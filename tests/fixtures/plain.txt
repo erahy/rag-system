@@ -1,0 +1,7 @@
+Retrieval-augmented generation combines search with text generation.
+
+A retriever finds passages that are relevant to a question. The generator then answers using only those passages, and cites them.
+
+
+
+Good chunking keeps related sentences together.    Exact offsets let every answer point back to its source.
