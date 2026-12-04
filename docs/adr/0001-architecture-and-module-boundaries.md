@@ -24,7 +24,7 @@ to each other only through the domain models in `rag_system.models`.
 | `models` | `Document`, `Chunk`, metadata types, deterministic ids | done |
 | `ingestion` | File loaders (registry by extension), normalization, directory ingest | done |
 | `chunking` | `Chunker` protocol, fixed / recursive / markdown strategies, factory | done |
-| `embeddings` | Provider protocol plus concrete providers | planned |
+| `embeddings` | Provider protocol plus concrete providers (ADR 0002) | done |
 | `storage` | pgvector persistence of documents, chunks and vectors | planned |
 | `retrieval` | Semantic, keyword and hybrid search with metadata filters | planned |
 | `reranking` | Configurable rerankers | planned |

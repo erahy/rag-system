@@ -6,7 +6,7 @@ Nested groups use ``__`` as the delimiter, for example ``RAG_CHUNKING__CHUNK_SIZ
 from enum import StrEnum
 from typing import Self
 
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -35,6 +35,61 @@ class ChunkingSettings(BaseModel):
         return self
 
 
+class EmbeddingProvider(StrEnum):
+    HASHING = "hashing"
+    OPENAI_COMPATIBLE = "openai_compatible"
+
+
+class EmbeddingSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: EmbeddingProvider = EmbeddingProvider.HASHING
+    model: str | None = Field(
+        default=None, description="Model name sent to the provider; required for HTTP providers."
+    )
+    dimensions: int = Field(default=256, gt=0, description="Length of every embedding vector.")
+    base_url: str = Field(
+        default="https://api.openai.com/v1",
+        description="Base URL of an OpenAI-compatible API; requests go to {base_url}/embeddings.",
+    )
+    api_key: SecretStr | None = Field(
+        default=None, description="Bearer token; leave unset for local servers that need none."
+    )
+    batch_size: int = Field(default=64, gt=0, le=2048, description="Texts per HTTP request.")
+    timeout: float = Field(default=30.0, gt=0, description="HTTP timeout in seconds.")
+    max_retries: int = Field(
+        default=3, ge=0, le=10, description="Retries after the first attempt on 429/5xx/network."
+    )
+
+    @field_validator("base_url")
+    @classmethod
+    def _http_url(cls, value: str) -> str:
+        value = value.strip().rstrip("/")
+        if not value.startswith(("http://", "https://")):
+            raise ValueError("base_url must start with http:// or https://")
+        return value
+
+    @field_validator("model")
+    @classmethod
+    def _blank_model_is_unset(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return value.strip()
+
+    @field_validator("api_key")
+    @classmethod
+    def _blank_api_key_is_unset(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None or not value.get_secret_value().strip():
+            return None
+        return value
+
+    @model_validator(mode="after")
+    def _http_provider_needs_model(self) -> Self:
+        if self.provider is EmbeddingProvider.OPENAI_COMPATIBLE and self.model is None:
+            raise ValueError("model is required for the openai_compatible provider")
+        return self
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="RAG_",
@@ -46,3 +101,4 @@ class Settings(BaseSettings):
     )
 
     chunking: ChunkingSettings = ChunkingSettings()
+    embeddings: EmbeddingSettings = EmbeddingSettings()
