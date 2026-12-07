@@ -37,15 +37,29 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
     service in this repository.
 
   `embed_chunks(embedder, chunks)` returns `(chunk_id, vector)` pairs. Embedding is not
-  wired into the CLI yet, and vectors are not stored anywhere.
+  wired into the CLI yet.
+- **Vector storage** (`rag_system.storage`): a `VectorStore` protocol (upsert by chunk id,
+  `search(query_vector, k, where)` with exact-match metadata filters and a `document_id`
+  filter) and `InMemoryVectorStore`, exact brute-force cosine search. A store is bound to one
+  embedding model and dimension and refuses vectors from another. It is meant for tests, small
+  corpora and as the exact reference for evaluation; pgvector is the planned persistent store.
+- **Baseline retrieval** (`rag_system.retrieval`): a `Retriever` protocol and
+  `DenseRetriever(embedder, store)`, which indexes chunks and returns the nearest ones for a
+  query. Keyword and hybrid retrievers will implement the same protocol.
+- **Retrieval evaluation** (`rag_system.evaluation`): Recall@k, Precision@k, MRR and graded
+  nDCG@k, plus a JSONL dataset format and `evaluate_retrieval(retriever, dataset)`, which
+  returns per-query metrics (with found and missed evidence) and means. Queries are judged by
+  short evidence passages a relevant chunk must contain, not by chunk ids, so one dataset
+  stays valid across machines and chunking settings. See
+  `docs/adr/0003-retrieval-evaluation.md`.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures.
 
 ## Planned (not implemented yet)
 
-Further embedding providers, pgvector storage, metadata
-filtering, hybrid semantic and keyword retrieval, reranking, evaluation (Recall@K,
-Precision@K, MRR, NDCG, groundedness), LLM generation with citations, a FastAPI API,
+pgvector storage (Docker), document-level metadata filters, BM25 keyword retrieval and hybrid
+fusion, reranking, a committed evaluation dataset with recorded experiment results, answer
+evaluation (groundedness, relevance), LLM generation with citations, a FastAPI API,
 observability and Docker packaging.
 
 ## Setup
@@ -98,6 +112,36 @@ For example, a local Ollama server with `nomic-embed-text` would use
 .venv\Scripts\python -m tests.pdf_builder
 ```
 
+## Evaluating retrieval
+
+```python
+from pathlib import Path
+
+from rag_system.chunking import RecursiveChunker
+from rag_system.embeddings import HashingEmbedder
+from rag_system.evaluation import evaluate_retrieval, load_dataset
+from rag_system.ingestion import ingest_directory
+from rag_system.retrieval import DenseRetriever
+from rag_system.storage import InMemoryVectorStore
+
+documents = ingest_directory(Path("tests/fixtures")).documents
+chunker = RecursiveChunker(chunk_size=200, chunk_overlap=0)
+embedder = HashingEmbedder(dimensions=512)
+retriever = DenseRetriever(
+    embedder, InMemoryVectorStore(model_name=embedder.model_name, dimensions=512)
+)
+retriever.index([chunk for document in documents for chunk in chunker.chunk(document)])
+
+report = evaluate_retrieval(retriever, load_dataset(Path("eval.jsonl")), k_values=(1, 3, 5))
+print(report.summary())
+```
+
+`eval.jsonl` holds one query per line:
+
+```json
+{"id": "q1", "query": "install python homebrew macos", "passages": [{"text": "Install Python with Homebrew", "grade": 2}]}
+```
+
 ## Layout
 
 ```
@@ -107,10 +151,14 @@ src/rag_system/
   ingestion/       loaders, registry, normalization, file and directory ingest
   chunking/        Chunker protocol, strategies, factory
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
+  storage/         VectorStore protocol, exact in-memory store
+  retrieval/       Retriever protocol, dense baseline retriever
+  evaluation/      metrics, JSONL datasets, retrieval evaluation report
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
 docs/adr/          architecture decision records
 ```
 
 See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundaries and
-`docs/adr/0002-embedding-providers.md` for the embedding design.
+`docs/adr/0002-embedding-providers.md` for the embedding design and
+`docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation.
