@@ -1,0 +1,31 @@
+{"id": "broker-needed", "query": "Do I have to run Redis or RabbitMQ alongside it?", "passages": [{"text": "do not want to run a separate broker such as Redis or RabbitMQ", "grade": 2}, {"text": "stores jobs in a single SQLite file", "grade": 1}]}
+{"id": "crash-after-enqueue", "query": "If the producer crashes right after enqueueing, is the job lost?", "passages": [{"text": "The job is written to the database before `enqueue` returns", "grade": 3}]}
+{"id": "delivery-guarantee", "query": "What delivery guarantee does the queue give?", "passages": [{"text": "This gives at-least-once delivery", "grade": 3}, {"text": "Delivery is at least once", "grade": 2}]}
+{"id": "worker-dies", "query": "What happens to a job when its worker process dies mid-task?", "passages": [{"text": "If a worker dies while holding a lease, the lease expires and the job becomes ready again", "grade": 3}]}
+{"id": "priority-order", "query": "Which job runs first when several are waiting in the same queue?", "passages": [{"text": "jobs with a higher priority number run first", "grade": 3}, {"text": "jobs with equal priority run in the order they were enqueued", "grade": 2}]}
+{"id": "multi-host", "query": "Can I share one queue between several servers over NFS?", "passages": [{"text": "SQLite locking over network filesystems such as NFS is unreliable", "grade": 3}, {"text": "For multi-host deployments, use a broker-based queue instead", "grade": 2}]}
+{"id": "python-version", "query": "Minimum Python version required", "passages": [{"text": "Driftwood requires Python 3.11 or newer", "grade": 3}, {"text": "Python 3.11 is now the minimum supported version", "grade": 1}]}
+{"id": "sqlite-version", "query": "Which SQLite version does my interpreter need to be built with?", "passages": [{"text": "SQLite 3.35 or later", "grade": 3}]}
+{"id": "install-metrics", "query": "How do I install the Prometheus exporter?", "passages": [{"text": "pip install \"driftwood[metrics]\"", "grade": 3}]}
+{"id": "create-tables", "query": "How do I create the database tables for the first time?", "passages": [{"text": "Run `driftwood init` once to create the database file and its tables", "grade": 3}]}
+{"id": "schema-upgrade", "query": "How are schema upgrades applied after a new release?", "passages": [{"text": "Schema upgrades between releases are applied with `driftwood migrate`", "grade": 3}]}
+{"id": "windows-onedrive", "query": "Random lock errors on Windows when the database is in a synced folder", "passages": [{"text": "keep the database outside folders that are synchronised by cloud storage clients", "grade": 3}, {"text": "A cloud storage client or antivirus scanner holding the file", "grade": 1}]}
+{"id": "db-location", "query": "Where is the database file stored by default?", "passages": [{"text": "The default is `driftwood.db` in the current working directory", "grade": 3}]}
+{"id": "lease-length", "query": "How long does a worker's claim on a job last?", "passages": [{"text": "The default lease lasts 30 seconds", "grade": 3}]}
+{"id": "long-tasks", "query": "Will a task that takes several minutes lose its lease?", "passages": [{"text": "A worker running a long task renews its lease every third of the lease length", "grade": 3}]}
+{"id": "poll-interval", "query": "How often does an idle worker look for new work?", "passages": [{"text": "The default poll interval is one second", "grade": 3}]}
+{"id": "disable-retries", "query": "How can I turn retries off completely?", "passages": [{"text": "Set it to 1 to disable retries", "grade": 3}]}
+{"id": "default-attempts", "query": "How many times will a failing job run by default?", "passages": [{"text": "The default is 5 attempts, counting the first run", "grade": 3}]}
+{"id": "backoff-schedule", "query": "How long does it wait between retry attempts?", "passages": [{"text": "the second attempt waits 2 seconds, the third 4 seconds and the fourth 8 seconds", "grade": 3}, {"text": "The delay is capped at 10 minutes", "grade": 2}]}
+{"id": "jitter", "query": "Why don't all failed jobs retry at exactly the same time?", "passages": [{"text": "A random jitter of up to 20 percent is added", "grade": 3}]}
+{"id": "skip-retries", "query": "A task got invalid input; how do I fail it without retrying?", "passages": [{"text": "A task can raise driftwood.PermanentError to fail immediately", "grade": 3}]}
+{"id": "requeue-dead", "query": "How do I put a dead-lettered job back on its queue?", "passages": [{"text": "\"driftwood dead requeue <job-id>\"", "grade": 3}, {"text": "resets its attempt count to zero", "grade": 1}]}
+{"id": "dead-retention", "query": "How long are dead-lettered jobs kept?", "passages": [{"text": "Dead-lettered jobs are kept for 14 days by default", "grade": 3}]}
+{"id": "task-timeout", "query": "Is a task thread killed when it exceeds its time limit?", "passages": [{"text": "Python cannot kill a running thread", "grade": 3}]}
+{"id": "backup", "query": "How do I back up the queue database safely while it is running?", "passages": [{"text": "Use driftwood backup <destination> instead", "grade": 3}, {"text": "SQLite online backup API", "grade": 2}]}
+{"id": "metrics-port", "query": "Which port does the metrics endpoint use?", "passages": [{"text": "listens on port 9464 by default", "grade": 3}]}
+{"id": "queue-backlog", "query": "The number of ready jobs keeps growing. What should I do?", "passages": [{"text": "add worker processes or raise the concurrency", "grade": 3}]}
+{"id": "disk-space", "query": "The database file stays large after old jobs are deleted", "passages": [{"text": "Run driftwood vacuum during a quiet period to reclaim disk space", "grade": 3}, {"text": "Deleting rows does not shrink the file", "grade": 2}]}
+{"id": "graceful-shutdown", "query": "What does a worker do when it receives SIGTERM?", "passages": [{"text": "waits up to 25 seconds for running tasks to finish", "grade": 3}]}
+{"id": "database-locked", "query": "Fixing database is locked errors", "passages": [{"text": "Raise `DRIFTWOOD_BUSY_TIMEOUT` first", "grade": 3}, {"text": "reduce the number of worker processes and raise their concurrency instead", "grade": 2}]}
+{"id": "redis-backend", "query": "Is there still a Redis storage backend?", "passages": [{"text": "Removed the experimental Redis backend", "grade": 3}]}

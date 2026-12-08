@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Operating Driftwood</title>
+</head>
+<body>
+  <h1>Operating Driftwood</h1>
+
+  <h2>Backups</h2>
+  <p>Do not copy the database file while workers are running: a plain file copy can capture a
+  half-written page. Use <code>driftwood backup &lt;destination&gt;</code> instead. It uses the
+  SQLite online backup API, which produces a consistent snapshot while the queue keeps
+  running.</p>
+  <p>To restore, stop every worker, replace the database file with the backup, and start the
+  workers again. Jobs that were in progress when the backup was taken are ready again after a
+  restore because their leases have expired.</p>
+
+  <h2>Monitoring</h2>
+  <p>With the metrics extra installed, each worker serves Prometheus metrics over HTTP. The
+  metrics endpoint listens on port 9464 by default; change it with
+  <code>DRIFTWOOD_METRICS_PORT</code>.</p>
+  <ul>
+    <li><code>driftwood_jobs_ready</code>: jobs waiting to run, per queue.</li>
+    <li><code>driftwood_job_duration_seconds</code>: a histogram of task run times.</li>
+    <li><code>driftwood_dead_letter_total</code>: jobs moved to the dead-letter table.</li>
+  </ul>
+  <p>A steadily growing ready count means the workers cannot keep up: add worker processes or
+  raise the concurrency.</p>
+
+  <h2>Database maintenance</h2>
+  <p>Finished jobs are deleted after 7 days by the cleanup task, which every worker runs once an
+  hour. Deleting rows does not shrink the file. Run <code>driftwood vacuum</code> during a quiet
+  period to reclaim disk space; it needs free space equal to the size of the database while it
+  runs.</p>
+
+  <h2>Shutting down</h2>
+  <p>On SIGTERM a worker stops claiming new jobs and waits up to 25 seconds for running tasks to
+  finish. Tasks still running after that grace period are abandoned and their jobs become ready
+  again when their leases expire.</p>
+</body>
+</html>

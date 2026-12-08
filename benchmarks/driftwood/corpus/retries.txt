@@ -1,0 +1,35 @@
+Retries and the dead-letter table
+=================================
+
+When a task raises an exception, the worker records the error message and the traceback on the
+job and schedules another attempt, unless the job has used all of its attempts.
+
+Backoff
+
+The delay before attempt n is the base delay multiplied by 2 to the power of (n - 2), so with
+the default base of 2 seconds the second attempt waits 2 seconds, the third 4 seconds and the
+fourth 8 seconds. A random jitter of up to 20 percent is added so that many failing jobs do not
+retry at the same moment. The delay is capped at 10 minutes no matter how many attempts remain.
+
+Errors that should not be retried
+
+A task can raise driftwood.PermanentError to fail immediately. The job skips any remaining
+attempts and goes straight to the dead-letter table. Use it for errors that a retry cannot fix,
+such as invalid input.
+
+The dead-letter table
+
+After the last attempt fails, the job moves to the dead-letter table together with its final
+error. Dead-lettered jobs are never run again automatically. List them with
+"driftwood dead list" and put one back on its queue with "driftwood dead requeue <job-id>",
+which resets its attempt count to zero.
+
+Dead-lettered jobs are kept for 14 days by default and then deleted by the cleanup task. Change
+the retention with DRIFTWOOD_DEAD_LETTER_DAYS.
+
+Timeouts
+
+A task can declare a time limit with the timeout argument of the task decorator. When the limit
+is exceeded, the worker stops waiting for the task, records a timeout error and treats it like
+any other failure. Python cannot kill a running thread, so the task's thread may keep running in
+the background until it finishes on its own.

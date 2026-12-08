@@ -1,4 +1,9 @@
-"""Command-line entry point: ``python -m rag_system ingest <path>``."""
+"""Command-line entry point.
+
+- ``python -m rag_system ingest <path>``: load and chunk files, print counts and failures.
+- ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment, print its
+  metrics and optionally append the record to a results file.
+"""
 
 import argparse
 import sys
@@ -10,6 +15,17 @@ from pydantic import ValidationError
 
 from rag_system.chunking import build_chunker
 from rag_system.config import ChunkingSettings, ChunkingStrategy, Settings
+from rag_system.embeddings import build_embedder
+from rag_system.embeddings.errors import EmbeddingError
+from rag_system.evaluation import (
+    DatasetError,
+    ExperimentError,
+    ExperimentRecord,
+    append_record,
+    load_dataset,
+    run_experiment,
+)
+from rag_system.evaluation.retrieval import DEFAULT_K_VALUES
 from rag_system.ingestion import ingest_path
 
 EXIT_OK = 0
@@ -26,14 +42,41 @@ def _parser() -> argparse.ArgumentParser:
         description="Exits with code 1 if any file failed to ingest.",
     )
     ingest.add_argument("path", type=Path, help="File or directory to ingest.")
-    ingest.add_argument(
+    _add_chunking_options(ingest)
+
+    evaluate = commands.add_parser(
+        "evaluate",
+        help="Run a retrieval experiment on a corpus and a JSONL dataset; print the metrics.",
+        description=(
+            "Ingests every file in CORPUS (all must load), chunks and indexes it with the "
+            "configured embedder (RAG_EMBEDDINGS__*) in the exact in-memory store, and scores "
+            "the DATASET queries."
+        ),
+    )
+    evaluate.add_argument("corpus", type=Path, help="Directory of documents to index.")
+    evaluate.add_argument("dataset", type=Path, help="JSONL file of judged queries.")
+    _add_chunking_options(evaluate)
+    evaluate.add_argument(
+        "--k",
+        type=int,
+        nargs="+",
+        default=list(DEFAULT_K_VALUES),
+        help="Cut-offs to score (default: %(default)s).",
+    )
+    evaluate.add_argument(
+        "--output", type=Path, help="Append the experiment record to this JSONL file."
+    )
+    return parser
+
+
+def _add_chunking_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
         "--strategy",
         choices=[strategy.value for strategy in ChunkingStrategy],
         help="Chunking strategy (default from RAG_CHUNKING__STRATEGY).",
     )
-    ingest.add_argument("--chunk-size", type=int, help="Maximum chunk length in characters.")
-    ingest.add_argument("--chunk-overlap", type=int, help="Overlap between chunks in characters.")
-    return parser
+    command.add_argument("--chunk-size", type=int, help="Maximum chunk length in characters.")
+    command.add_argument("--chunk-overlap", type=int, help="Overlap between chunks in characters.")
 
 
 def _chunking_settings(args: argparse.Namespace) -> ChunkingSettings:
@@ -84,10 +127,75 @@ def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_FAILURES if result.failures else EXIT_OK
 
 
+def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    try:
+        chunking = _chunking_settings(args)
+        embedding_settings = Settings().embeddings
+    except ValidationError as exc:
+        print(f"error: invalid settings:\n{exc}", file=err)
+        return EXIT_USAGE
+    if any(k < 1 for k in args.k):
+        print("error: --k values must be positive", file=err)
+        return EXIT_USAGE
+    try:
+        dataset = load_dataset(args.dataset)
+    except DatasetError as exc:
+        print(f"error: {exc}", file=err)
+        return EXIT_USAGE
+
+    embedder = build_embedder(embedding_settings)
+    try:
+        record = run_experiment(
+            args.corpus,
+            dataset,
+            chunking=chunking,
+            embedder=embedder,
+            dataset_path=args.dataset,
+            k_values=args.k,
+        )
+    except ExperimentError as exc:
+        print(f"error: {exc}", file=err)
+        return EXIT_USAGE
+    except EmbeddingError as exc:
+        print(f"error: embedding failed: {exc}", file=err)
+        return EXIT_FAILURES
+    finally:
+        close = getattr(embedder, "close", None)
+        if callable(close):
+            close()
+
+    _print_record(record, out)
+    if args.output is not None:
+        append_record(args.output, record)
+        print(f"appended to {args.output}", file=out)
+    return EXIT_OK
+
+
+def _print_record(record: ExperimentRecord, out: TextIO) -> None:
+    print(record.label(), file=out)
+    print(
+        f"corpus {record.corpus.path}: {record.corpus.documents} documents, "
+        f"{record.chunks} chunks, sha256 {record.corpus.sha256[:12]}",
+        file=out,
+    )
+    print(
+        f"dataset {record.dataset.path}: {record.dataset.queries} queries, "
+        f"sha256 {record.dataset.sha256[:12]}",
+        file=out,
+    )
+    names = [f"{m}@{k}" for m in ("recall", "precision", "ndcg") for k in record.k_values]
+    for name in [*names, "mrr"]:
+        print(f"  {name:<14} {record.mean[name]:.3f}", file=out)
+    if record.missed:
+        print(f"queries with missed passages: {len(record.missed)}", file=out)
+
+
 def main(
     argv: Sequence[str] | None = None, out: TextIO | None = None, err: TextIO | None = None
 ) -> int:
     args = _parser().parse_args(argv)
     if args.command == "ingest":
         return _ingest(args, out or sys.stdout, err or sys.stderr)
+    if args.command == "evaluate":
+        return _evaluate(args, out or sys.stdout, err or sys.stderr)
     raise AssertionError(f"unhandled command {args.command!r}")

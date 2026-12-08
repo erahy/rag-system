@@ -52,13 +52,23 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   short evidence passages a relevant chunk must contain, not by chunk ids, so one dataset
   stays valid across machines and chunking settings. See
   `docs/adr/0003-retrieval-evaluation.md`.
+- **Reproducible experiments** (`rag_system.evaluation.experiment`): `run_experiment` ingests a
+  corpus, chunks and indexes it, evaluates a dataset and returns an `ExperimentRecord` with the
+  configuration, the package version, mean and per-query metrics, missed passages, and content
+  fingerprints of the corpus and dataset (independent of line endings and checkout location),
+  so two records can be checked for comparability before their metrics are compared. Records
+  are appended to a JSON Lines results file. See `docs/adr/0004-experiment-records.md`.
+- **Benchmark** (`benchmarks/driftwood/`): a small synthetic corpus (documentation for a
+  fictional job queue, in Markdown, text and HTML), 31 judged queries and the recorded
+  baselines below. A test re-runs every recorded baseline and requires identical metrics.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
-  any failures.
+  any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
+  prints its metrics (`--output results.jsonl` appends the record).
 
 ## Planned (not implemented yet)
 
 pgvector storage (Docker), document-level metadata filters, BM25 keyword retrieval and hybrid
-fusion, reranking, a committed evaluation dataset with recorded experiment results, answer
+fusion, reranking (each measured against the recorded dense baseline), answer
 evaluation (groundedness, relevance), LLM generation with citations, a FastAPI API,
 observability and Docker packaging.
 
@@ -142,6 +152,30 @@ print(report.summary())
 {"id": "q1", "query": "install python homebrew macos", "passages": [{"text": "Install Python with Homebrew", "grade": 2}]}
 ```
 
+## Benchmark: dense baseline on the Driftwood set
+
+Run one configuration and record it:
+
+```powershell
+.venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/corpus benchmarks/driftwood/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --output benchmarks/driftwood/results.jsonl
+```
+
+Recorded in `benchmarks/driftwood/results.jsonl` (hashing embedder, 256 dimensions, exact
+in-memory search, 7 documents, 31 queries):
+
+| Chunking | Size / overlap | Chunks | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
+|---|---|---|---|---|---|---|---|
+| recursive | 1000 / 150 | 13 | 0.242 | 0.774 | 0.952 | 0.539 | 0.486 |
+| recursive | 300 / 50 | 43 | 0.210 | 0.548 | 0.726 | 0.425 | 0.398 |
+| fixed | 300 / 50 | 41 | 0.274 | 0.565 | 0.742 | 0.434 | 0.403 |
+| markdown | 300 / 50 | 46 | 0.274 | 0.581 | 0.742 | 0.468 | 0.451 |
+
+How to read it: the hashing embedder matches tokens, not meaning, so these are the floor that
+keyword, hybrid and reranking runs must beat. The 1000-character rows score higher partly
+because the corpus is only 13 chunks at that size (ten results cover most of it); compare runs
+with similar chunk counts. The set is small and synthetic, so differences of a few hundredths
+are within what one query changes (1/31 = 0.032).
+
 ## Layout
 
 ```
@@ -153,12 +187,14 @@ src/rag_system/
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
   storage/         VectorStore protocol, exact in-memory store
   retrieval/       Retriever protocol, dense baseline retriever
-  evaluation/      metrics, JSONL datasets, retrieval evaluation report
+  evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
+benchmarks/        committed evaluation corpora, datasets and recorded results
 docs/adr/          architecture decision records
 ```
 
 See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundaries and
 `docs/adr/0002-embedding-providers.md` for the embedding design and
-`docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation.
+`docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation, and
+`docs/adr/0004-experiment-records.md` for experiment records and the benchmark.
