@@ -7,7 +7,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_system.evaluation.dataset import EvalQuery
 from rag_system.evaluation.metrics import ndcg_at_k, precision_at_k, recall_at_k, reciprocal_rank
-from rag_system.retrieval.dense import Retriever
+from rag_system.retrieval.base import Retriever
 
 DEFAULT_K_VALUES = (1, 3, 5, 10)
 

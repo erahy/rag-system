@@ -8,7 +8,12 @@ from pathlib import Path
 import pytest
 
 from rag_system.cli import EXIT_OK, EXIT_USAGE, main
-from rag_system.config import ChunkingSettings, ChunkingStrategy
+from rag_system.config import (
+    ChunkingSettings,
+    ChunkingStrategy,
+    RetrievalMethod,
+    RetrievalSettings,
+)
 from rag_system.embeddings import HashingEmbedder
 from rag_system.evaluation import (
     ExperimentError,
@@ -34,7 +39,9 @@ def run_cli(*argv: str) -> tuple[int, str, str]:
     return code, out.getvalue(), err.getvalue()
 
 
-def experiment(corpus: Path = CORPUS, **chunking: object) -> ExperimentRecord:
+def experiment(
+    corpus: Path = CORPUS, retrieval: RetrievalSettings | None = None, **chunking: object
+) -> ExperimentRecord:
     settings = ChunkingSettings.model_validate(
         {"strategy": "recursive", "chunk_size": 300, "chunk_overlap": 50, **chunking}
     )
@@ -44,6 +51,7 @@ def experiment(corpus: Path = CORPUS, **chunking: object) -> ExperimentRecord:
         chunking=settings,
         embedder=HashingEmbedder(dimensions=256),
         dataset_path=QUERIES,
+        retrieval=retrieval,
     )
 
 
@@ -68,17 +76,22 @@ class TestCommittedBenchmark:
 
     def test_recorded_results_reproduce_exactly(self) -> None:
         records = load_records(RESULTS)
-        assert records, "the benchmark has recorded baselines"
+        assert {r.retrieval.method for r in records} == set(RetrievalMethod)
         for recorded in records:
-            assert recorded.embedding.model_name == "hashing-blake2b-256"
+            embedder = None
+            if recorded.embedding is not None:
+                assert recorded.embedding.model_name == "hashing-blake2b-256"
+                embedder = HashingEmbedder(dimensions=recorded.embedding.dimensions)
             rerun = run_experiment(
                 CORPUS,
                 load_dataset(QUERIES),
                 chunking=recorded.chunking,
-                embedder=HashingEmbedder(dimensions=recorded.embedding.dimensions),
+                embedder=embedder,
                 dataset_path=QUERIES,
                 k_values=recorded.k_values,
+                retrieval=recorded.retrieval,
             )
+            assert rerun.retriever == recorded.retriever, recorded.label()
             assert rerun.comparable_with(recorded), recorded.label()
             assert rerun.chunks == recorded.chunks, recorded.label()
             assert rerun.mean == recorded.mean, recorded.label()
@@ -157,9 +170,62 @@ class TestRunExperiment:
         with pytest.raises(ExperimentError, match="no documents"):
             experiment(tmp_path / "empty")
 
+    def test_bm25_needs_no_embedder_and_records_its_parameters(self) -> None:
+        retrieval = RetrievalSettings.model_validate({"method": "bm25", "bm25": {"k1": 0.9}})
+        record = run_experiment(
+            CORPUS,
+            load_dataset(QUERIES),
+            chunking=ChunkingSettings(strategy=ChunkingStrategy.MARKDOWN, chunk_size=300,
+                                      chunk_overlap=50),
+            embedder=None,
+            dataset_path=QUERIES,
+            retrieval=retrieval,
+        )  # fmt: skip
+        assert record.retriever == "bm25:k1=0.9,b=0.75"
+        assert record.retrieval == retrieval
+        assert record.embedding is None
+        assert record.schema_version == 2
+
+    def test_hybrid_records_both_parts(self) -> None:
+        record = experiment(retrieval=RetrievalSettings(method=RetrievalMethod.HYBRID))
+        assert record.retriever == (
+            "rrf:k=60,depth=50[dense:hashing-blake2b-256, bm25:k1=1.2,b=0.75]"
+        )
+        assert record.embedding is not None
+        assert record.retrieval.fusion is not None
+
+    def test_dense_and_hybrid_need_an_embedder(self) -> None:
+        for method in (RetrievalMethod.DENSE, RetrievalMethod.HYBRID):
+            with pytest.raises(ValueError, match="needs an embedder"):
+                run_experiment(
+                    CORPUS,
+                    load_dataset(QUERIES),
+                    chunking=ChunkingSettings(),
+                    embedder=None,
+                    dataset_path=QUERIES,
+                    retrieval=RetrievalSettings(method=method),
+                )
+
+    def test_schema_1_records_load_as_dense_runs(self) -> None:
+        committed = [
+            json.loads(line)
+            for line in RESULTS.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        old = [row for row in committed if row["schema_version"] == 1]
+        assert old
+        assert all("retrieval" not in row for row in old)
+        for row in old:
+            record = ExperimentRecord.model_validate(row)
+            assert record.retrieval == RetrievalSettings()
+            assert record.retriever.startswith("dense:")
+
     def test_records_round_trip_through_a_results_file(self, tmp_path: Path) -> None:
         results = tmp_path / "out" / "results.jsonl"
-        first, second = experiment(), experiment(strategy="fixed")
+        first = experiment()
+        second = experiment(
+            retrieval=RetrievalSettings(method=RetrievalMethod.BM25), strategy="fixed"
+        )
         append_record(results, first)
         append_record(results, second)
         assert load_records(results) == [first, second]
@@ -181,6 +247,44 @@ class TestEvaluateCommand:
         [line] = output.read_text(encoding="utf-8").splitlines()
         assert json.loads(line)["k_values"] == [1, 5]
 
+    def test_retriever_option_selects_and_records_the_method(self, tmp_path: Path) -> None:
+        output = tmp_path / "results.jsonl"
+        code, out, err = run_cli(
+            "evaluate", str(CORPUS), str(QUERIES), "--retriever", "bm25", "--bm25-b", "0.5",
+            "--output", str(output),
+        )  # fmt: skip
+        assert (code, err) == (EXIT_OK, "")
+        assert out.startswith("bm25:k1=1.2,b=0.5 recursive size=1000 overlap=150\n")
+
+        code, out, err = run_cli(
+            "evaluate", str(CORPUS), str(QUERIES), "--retriever", "hybrid", "--rrf-k", "10",
+            "--candidate-depth", "20", "--output", str(output),
+        )  # fmt: skip
+        assert (code, err) == (EXIT_OK, "")
+        assert out.startswith("rrf:k=10,depth=20[dense:hashing-blake2b-256, bm25:k1=1.2,b=0.75]")
+
+        bm25, hybrid = (json.loads(line) for line in output.read_text("utf-8").splitlines())
+        assert bm25["retrieval"] == {
+            "method": "bm25",
+            "bm25": {"k1": 1.2, "b": 0.5},
+            "fusion": None,
+        }
+        assert bm25["embedding"] is None
+        assert hybrid["retrieval"]["fusion"] == {"rrf_k": 10, "candidate_depth": 20}
+        assert hybrid["embedding"] == {"model_name": "hashing-blake2b-256", "dimensions": 256}
+
+    def test_dense_is_the_default_retriever(self, tmp_path: Path) -> None:
+        output = tmp_path / "results.jsonl"
+        code, _, _ = run_cli("evaluate", str(CORPUS), str(QUERIES), "--output", str(output))
+        assert code == EXIT_OK
+        record = load_records(output)[0]
+        assert record.retrieval == RetrievalSettings()
+
+    def test_unknown_retriever_is_rejected_by_argparse(self) -> None:
+        with pytest.raises(SystemExit) as exit_info:
+            run_cli("evaluate", str(CORPUS), str(QUERIES), "--retriever", "sparse")
+        assert exit_info.value.code == EXIT_USAGE
+
     def test_uses_embedding_settings_from_the_environment(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -194,6 +298,9 @@ class TestEvaluateCommand:
         [
             (["--k", "0"], "--k values must be positive"),
             (["--chunk-size", "50", "--chunk-overlap", "60"], "must be smaller than chunk_size"),
+            (["--bm25-k1", "1.5"], "bm25 parameters apply only"),
+            (["--retriever", "bm25", "--rrf-k", "10"], "fusion parameters apply only"),
+            (["--retriever", "bm25", "--bm25-b", "2"], "less than or equal to 1"),
         ],
     )
     def test_bad_options_are_usage_errors(self, extra: list[str], message: str) -> None:

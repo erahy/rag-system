@@ -1,10 +1,11 @@
 """Reproducible retrieval experiments: one configuration, one corpus, one dataset, one record.
 
-:func:`run_experiment` ingests a corpus directory, chunks it, indexes it with a dense retriever
-over the exact in-memory store, evaluates it on a dataset and returns an
-:class:`ExperimentRecord`. The record holds everything needed to compare runs and to tell
-whether two runs are comparable at all: fingerprints of the corpus and the dataset, the chunking
-and embedding configuration, the package version, and the mean and per-query metrics.
+:func:`run_experiment` ingests a corpus directory, chunks it, indexes it with the configured
+retriever (dense over the exact in-memory store, BM25, or a fusion of both), evaluates it on a
+dataset and returns an :class:`ExperimentRecord`. The record holds everything needed to compare
+runs and to tell whether two runs are comparable at all: fingerprints of the corpus and the
+dataset, the chunking, retrieval and embedding configuration, the package version, and the mean
+and per-query metrics.
 
 Fingerprints are computed from content, not from file bytes or absolute paths, so a checkout
 with different line endings (``core.autocrlf``) or in another folder gets the same fingerprint:
@@ -13,7 +14,8 @@ with different line endings (``core.autocrlf``) or in another folder gets the sa
   normalized text, in sorted order;
 - dataset: SHA-256 over the canonical JSON of the parsed queries.
 
-Records are appended to a JSON Lines file with :func:`append_record`, one line per run.
+Records are appended to a JSON Lines file with :func:`append_record`, one line per run. Schema 1
+records predate the ``retrieval`` field and load as dense runs, which is what they were.
 """
 
 import hashlib
@@ -26,16 +28,16 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_system import __version__
 from rag_system.chunking import build_chunker
-from rag_system.config import ChunkingSettings
+from rag_system.config import ChunkingSettings, RetrievalMethod, RetrievalSettings
 from rag_system.embeddings.base import Embedder
 from rag_system.evaluation.dataset import EvalQuery
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES, evaluate_retrieval
 from rag_system.ingestion import ingest_directory
-from rag_system.models import Document
-from rag_system.retrieval import DenseRetriever
+from rag_system.models import Chunk, Document
+from rag_system.retrieval import BM25Retriever, DenseRetriever, HybridRetriever, Retriever
 from rag_system.storage import InMemoryVectorStore
 
-RECORD_SCHEMA_VERSION = 1
+RECORD_SCHEMA_VERSION = 2
 
 
 class ExperimentError(RuntimeError):
@@ -77,7 +79,10 @@ class ExperimentRecord(BaseModel):
     corpus: CorpusFingerprint
     dataset: DatasetFingerprint
     chunking: ChunkingSettings
-    embedding: EmbeddingDescription
+    retrieval: RetrievalSettings = RetrievalSettings()
+    embedding: EmbeddingDescription | None = Field(
+        description="None when the retriever uses no embeddings (BM25)."
+    )
     chunks: int
     k_values: tuple[int, ...]
     mean: dict[str, float]
@@ -129,15 +134,23 @@ def run_experiment(
     dataset: Sequence[EvalQuery],
     *,
     chunking: ChunkingSettings,
-    embedder: Embedder,
+    embedder: Embedder | None,
     dataset_path: Path,
     k_values: Sequence[int] = DEFAULT_K_VALUES,
+    retrieval: RetrievalSettings | None = None,
 ) -> ExperimentRecord:
     """Ingest, chunk, index and evaluate; every corpus file must load.
 
+    ``retrieval`` defaults to dense. ``embedder`` is required for dense and hybrid retrieval and
+    ignored for BM25.
+
     Raises:
         ExperimentError: the corpus is not a directory, a file failed to load, or it is empty.
+        ValueError: the retrieval method needs an embedder and none was given.
     """
+    retrieval = retrieval or RetrievalSettings()
+    if retrieval.uses_embeddings and embedder is None:
+        raise ValueError(f"{retrieval.method.value} retrieval needs an embedder")
     if not corpus_dir.is_dir():
         raise ExperimentError(f"{corpus_dir} is not a directory")
     ingested = ingest_directory(corpus_dir)
@@ -149,10 +162,13 @@ def run_experiment(
 
     chunker = build_chunker(chunking)
     chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
-    store = InMemoryVectorStore(model_name=embedder.model_name, dimensions=embedder.dimensions)
-    retriever = DenseRetriever(embedder, store)
-    retriever.index(chunks)
+    retriever = _build_retriever(retrieval, embedder, chunks)
     report = evaluate_retrieval(retriever, dataset, k_values=k_values)
+    embedding = (
+        EmbeddingDescription(model_name=embedder.model_name, dimensions=embedder.dimensions)
+        if embedder is not None and retrieval.uses_embeddings
+        else None
+    )
 
     return ExperimentRecord(
         recorded_at=datetime.now(UTC).replace(microsecond=0),
@@ -169,9 +185,8 @@ def run_experiment(
             sha256=dataset_fingerprint(dataset),
         ),
         chunking=chunking,
-        embedding=EmbeddingDescription(
-            model_name=embedder.model_name, dimensions=embedder.dimensions
-        ),
+        retrieval=retrieval,
+        embedding=embedding,
         chunks=len(chunks),
         k_values=report.k_values,
         mean={name: round(value, 6) for name, value in report.mean.items()},
@@ -180,6 +195,33 @@ def run_experiment(
             for q in report.queries
         },
         missed={q.query_id: q.missed for q in report.queries if q.missed},
+    )
+
+
+def _build_retriever(
+    settings: RetrievalSettings, embedder: Embedder | None, chunks: Sequence[Chunk]
+) -> Retriever:
+    dense: DenseRetriever | None = None
+    if settings.uses_embeddings:
+        assert embedder is not None
+        store = InMemoryVectorStore(model_name=embedder.model_name, dimensions=embedder.dimensions)
+        dense = DenseRetriever(embedder, store)
+        dense.index(chunks)
+        if settings.method is RetrievalMethod.DENSE:
+            return dense
+
+    assert settings.bm25 is not None
+    keyword = BM25Retriever(k1=settings.bm25.k1, b=settings.bm25.b)
+    keyword.index(chunks)
+    if settings.method is RetrievalMethod.BM25:
+        return keyword
+
+    assert dense is not None
+    assert settings.fusion is not None
+    return HybridRetriever(
+        [dense, keyword],
+        rrf_k=settings.fusion.rrf_k,
+        candidate_depth=settings.fusion.candidate_depth,
     )
 
 

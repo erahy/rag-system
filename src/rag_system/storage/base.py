@@ -29,7 +29,8 @@ class EmbeddingMismatchError(StorageError):
 class SearchHit(NamedTuple):
     chunk: Chunk
     score: float
-    """Cosine similarity in [-1, 1]; higher is more similar."""
+    """Higher is more relevant. Vector stores return cosine similarity in [-1, 1]; retrievers
+    may return another scale (BM25 score, fused rank score)."""
 
 
 class VectorStore(Protocol):

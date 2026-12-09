@@ -4,10 +4,14 @@ import pytest
 from pydantic import ValidationError
 
 from rag_system.config import (
+    BM25Settings,
     ChunkingSettings,
     ChunkingStrategy,
     EmbeddingProvider,
     EmbeddingSettings,
+    FusionSettings,
+    RetrievalMethod,
+    RetrievalSettings,
     Settings,
 )
 
@@ -135,3 +139,38 @@ def test_openai_compatible_provider_requires_model() -> None:
 def test_invalid_embedding_values_are_rejected(values: dict[str, object]) -> None:
     with pytest.raises(ValidationError):
         EmbeddingSettings.model_validate(values)
+
+
+class TestRetrievalSettings:
+    def test_dense_by_default_without_keyword_or_fusion_parameters(self) -> None:
+        settings = RetrievalSettings()
+        assert settings.method is RetrievalMethod.DENSE
+        assert (settings.bm25, settings.fusion) == (None, None)
+        assert settings.uses_embeddings
+
+    def test_methods_get_default_parameters_for_the_parts_they_use(self) -> None:
+        bm25 = RetrievalSettings(method=RetrievalMethod.BM25)
+        assert bm25.bm25 == BM25Settings(k1=1.2, b=0.75)
+        assert bm25.fusion is None
+        assert not bm25.uses_embeddings
+
+        hybrid = RetrievalSettings.model_validate({"method": "hybrid", "fusion": {"rrf_k": 10}})
+        assert hybrid.bm25 == BM25Settings()
+        assert hybrid.fusion == FusionSettings(rrf_k=10, candidate_depth=50)
+        assert hybrid.uses_embeddings
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            ({"bm25": {"k1": 1.0}}, "bm25 parameters apply only"),
+            ({"method": "bm25", "fusion": {}}, "fusion parameters apply only"),
+            ({"method": "bm25", "bm25": {"b": 1.5}}, "less than or equal to 1"),
+            ({"method": "hybrid", "fusion": {"candidate_depth": 0}}, "greater than 0"),
+            ({"method": "sparse"}, "not a valid RetrievalMethod"),
+        ],
+    )
+    def test_invalid_combinations_are_rejected(
+        self, values: dict[str, object], message: str
+    ) -> None:
+        with pytest.raises(ValidationError, match=message):
+            RetrievalSettings.model_validate(values)

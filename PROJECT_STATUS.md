@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-08 (session 4)
+Last updated: 2026-12-09 (session 5)
 
 ## Objective
 
@@ -27,15 +27,17 @@ src/rag_system/
                    embed_chunks helper, typed errors
   storage/         VectorStore protocol (upsert, search with metadata/document_id filter,
                    bound to one model), InMemoryVectorStore (exact cosine)
-  retrieval/       Retriever protocol, DenseRetriever (embedder + store, mismatch refused)
+  retrieval/       Retriever protocol (base.py), DenseRetriever (embedder + store, mismatch
+                   refused), BM25Retriever (in-memory inverted index, Lucene idf, no stemming),
+                   HybridRetriever (reciprocal rank fusion over 2+ retrievers)
   evaluation/      metrics (Recall@k, Precision@k, MRR, graded nDCG@k), JSONL datasets judged
                    by evidence passages, evaluate_retrieval -> RetrievalReport, experiment.py
-                   (run_experiment -> ExperimentRecord with corpus/dataset fingerprints,
-                   append/load JSONL results)
+                   (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
+                   retrieval settings, schema v2; v1 records load as dense; append/load JSONL)
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
-Planned modules (not built): pgvector store, keyword/hybrid retrieval, reranking,
+Planned modules (not built): pgvector store, reranking,
 generation, api.
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
@@ -51,17 +53,17 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 4 | Embedding provider abstraction | Done (hashing + OpenAI-compatible HTTP; HTTP not run against a live service) |
 | 5 | Vector storage | Partial (VectorStore protocol + exact in-memory store; pgvector blocked on Docker this session) |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
-| 7 | Hybrid retrieval | Not started |
+| 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Not started |
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, committed Driftwood benchmark with 31 queries; no answer metrics) |
-| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, 4 recorded dense baselines comparing chunkers; no hybrid/rerank runs yet) |
+| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, 4 dense, 2 BM25 and 2 hybrid recorded runs; `--retriever`; no rerank runs yet) |
 | 11 | Generation and citations | Not started |
 | 12 | API and observability | Not started |
 | 13 | Integration testing | Not started |
 | 14 | Documentation and deployment | Partial (README with benchmark table, ADRs 0001-0004; no Docker) |
 
-Delivery schedule position: Week 1 (Foundations, Dec 3–9). On track for retrieval and evaluation,
-ahead on experimentation (planned for Week 4). Risk: pgvector needs Docker, which did not answer
+Delivery schedule position: end of Week 1 (Foundations, Dec 3–9). On track; hybrid retrieval
+(Week 3) and experimentation (Week 4) are ahead of plan. Risk: pgvector needs Docker, which did not answer
 on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider and a key.
 
 ## Completed tasks
@@ -87,10 +89,16 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   command, four recorded dense baselines (recursive 1000/150 and recursive/fixed/markdown
   300/50), a test that re-runs every recorded baseline and requires identical metrics, ADR 0004.
 
+- 2026-12-09: `retrieval/keyword.py` (BM25, k1/b configurable, NFKC + casefold tokenizer, zero
+  scores not returned, filters restrict results but not statistics), `retrieval/hybrid.py`
+  (RRF, k = 60, candidate depth 50, ties by chunk id), `Retriever` protocol moved to
+  `retrieval/base.py`, `ExperimentRecord.retrieval` settings (schema v2, v1 rows still load and
+  replay), `evaluate --retriever dense|bm25|hybrid` with `--bm25-k1 --bm25-b --rrf-k
+  --candidate-depth`, four recorded BM25/hybrid rows, ADR 0005.
+
 ## Remaining tasks
 
 - pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
-- BM25/keyword retrieval, hybrid fusion (measured against the dense baseline).
 - Reranking with configurable models.
 - A larger evaluation set (31 queries: one query moves a mean by ~0.03); answer groundedness
   and relevance.
@@ -123,8 +131,17 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - An evidence passage split across two chunks is found in neither; passages must be shorter
   than the smallest chunk size under test.
 - The hashing embedder does no stemming ("finds" and "find" are different tokens).
+- Hybrid currently scores below BM25 alone on Driftwood (markdown 300/50: MRR 0.587 vs 0.756),
+  because the only embedder available is the token-hashing baseline, which adds noise rather
+  than semantics. Hybrid has not been measured with a semantic embedder (none available here).
+- The hybrid candidate depth (50) exceeds the benchmark's chunk counts (46 and 13), so every
+  recorded hybrid run fuses full rankings; depth has not been exercised as a cut-off.
+- BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-09: `pytest` 425 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
+36 source files) clean. `evaluate --retriever bm25|hybrid` run for the four recorded rows.
 
 2026-12-08: `pytest` 383 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
 33 source files) clean. The `evaluate` command was run for the four recorded baselines.
@@ -154,22 +171,28 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 - ADR 0004: self-written benchmark corpus; experiment records with content fingerprints and a
   comparability check; append-only JSONL results; recorded hashing baselines are a regression
   test; experiments use exact in-memory search.
+- ADR 0005: BM25 tokenizer without stemming (identifiers and error codes stay intact); Lucene
+  idf; RRF instead of score blending (no score calibration across retrievers); retrieval
+  settings stored in experiment records.
 
 ## Recommended next tasks
 
-1. BM25 keyword retriever behind the `Retriever` protocol and a reciprocal-rank-fusion hybrid
-   retriever, each recorded on the Driftwood benchmark next to the dense baselines (add
-   `--retriever dense|bm25|hybrid` to `evaluate`).
-2. pgvector store implementing `VectorStore` (docker compose, integration tests that skip without
+1. Grow the Driftwood benchmark (more documents with exact identifiers and error codes, ~60
+   queries) so retriever differences exceed one query's weight (~0.03 today).
+2. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic baseline, recorded
+   against BM25 and hybrid; a cross-encoder or hosted reranker behind the same protocol when a
+   model server is available.
+3. pgvector store implementing `VectorStore` (docker compose, integration tests that skip without
    `RAG_DATABASE_URL`) once Docker runs on this machine.
-3. Grow the benchmark (more documents with exact identifiers and error codes, ~60 queries) so
-   differences between retrievers are larger than one query's weight.
+4. Generation with citations behind an OpenAI-compatible chat client (user decision 2026-12-09:
+   OpenAI-compatible first, local Ollama as the target for real runs), after the orchestrator
+   and browser-agent providers.
 
 ## Exact next step
 
-Add `rag_system/retrieval/keyword.py`: a `BM25Retriever` (k1 = 1.2, b = 0.75, a small tokenizer
-shared with nothing else: casefold, split on non-alphanumerics, no stemming) that indexes chunks
-in memory and implements `Retriever` (including the metadata filter); then
-`rag_system/retrieval/hybrid.py` with reciprocal rank fusion (k = 60) over any two retrievers.
-Add `--retriever` to `evaluate`, record BM25 and hybrid on `markdown 300/50` next to the dense
-row, and update the README table with the measured differences.
+Grow the benchmark without invalidating recorded rows: Driftwood's corpus and dataset are
+fingerprinted, so extend it as a new version (`benchmarks/driftwood/v2/` or a new set) with 3-4
+more documents containing exact identifiers (error codes, config keys, versions) and ~60 judged
+queries mixing exact-term and paraphrased questions. Keep v1 and its rows replayable; record
+dense, BM25 and hybrid on markdown 300/50 and recursive 1000/150 for v2; note the choice in
+ADR 0006. Then start the `Reranker` protocol.

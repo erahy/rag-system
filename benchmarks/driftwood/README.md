@@ -14,7 +14,8 @@ Rules kept by `tests/test_evaluation_experiment.py`:
 
 - every passage occurs in exactly one document;
 - passages are shorter than half the smallest chunk size in the recorded results;
-- every recorded run with the hashing embedder reproduces its metrics exactly.
+- every recorded run (dense with the hashing embedder, BM25, hybrid) reproduces its metrics
+  exactly, and each retrieval method has at least one recorded run.
 
 Changing a document or a query changes the corpus or dataset fingerprint, which makes earlier
 records incomparable with new ones. Re-record the baselines in the same commit.

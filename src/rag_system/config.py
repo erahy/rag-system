@@ -35,6 +35,67 @@ class ChunkingSettings(BaseModel):
         return self
 
 
+class RetrievalMethod(StrEnum):
+    DENSE = "dense"
+    BM25 = "bm25"
+    HYBRID = "hybrid"
+
+
+class BM25Settings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    k1: float = Field(default=1.2, ge=0, allow_inf_nan=False, description="Term-count saturation.")
+    b: float = Field(default=0.75, ge=0, le=1, description="Chunk-length normalization strength.")
+
+
+class FusionSettings(BaseModel):
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    rrf_k: int = Field(default=60, ge=0, description="Rank offset in 1 / (rrf_k + rank).")
+    candidate_depth: int = Field(
+        default=50, gt=0, description="Results each retriever contributes (at least k)."
+    )
+
+
+class RetrievalSettings(BaseModel):
+    """Which retriever ranks chunks, with the parameters of the parts it uses.
+
+    ``bm25`` is set for the bm25 and hybrid methods and ``fusion`` for hybrid (defaults are filled
+    in when omitted); parameters a method does not use are rejected. Hybrid fuses dense and BM25.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    method: RetrievalMethod = RetrievalMethod.DENSE
+    bm25: BM25Settings | None = None
+    fusion: FusionSettings | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_parameters(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            return data
+        filled = dict(data)
+        method = RetrievalMethod(filled.get("method", RetrievalMethod.DENSE))
+        if method in (RetrievalMethod.BM25, RetrievalMethod.HYBRID) and filled.get("bm25") is None:
+            filled["bm25"] = BM25Settings()
+        if method is RetrievalMethod.HYBRID and filled.get("fusion") is None:
+            filled["fusion"] = FusionSettings()
+        return filled
+
+    @model_validator(mode="after")
+    def _parameters_match_method(self) -> Self:
+        if self.method is RetrievalMethod.DENSE and self.bm25 is not None:
+            raise ValueError("bm25 parameters apply only to the bm25 and hybrid methods")
+        if self.method is not RetrievalMethod.HYBRID and self.fusion is not None:
+            raise ValueError("fusion parameters apply only to the hybrid method")
+        return self
+
+    @property
+    def uses_embeddings(self) -> bool:
+        return self.method is not RetrievalMethod.BM25
+
+
 class EmbeddingProvider(StrEnum):
     HASHING = "hashing"
     OPENAI_COMPATIBLE = "openai_compatible"

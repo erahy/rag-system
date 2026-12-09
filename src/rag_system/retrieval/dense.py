@@ -1,22 +1,10 @@
 """Baseline dense retrieval: embed the query, return the nearest chunks from a vector store."""
 
 from collections.abc import Sequence
-from typing import Protocol
 
 from rag_system.embeddings.base import Embedder, embed_chunks
 from rag_system.models import Chunk
 from rag_system.storage.base import EmbeddingMismatchError, MetadataFilter, SearchHit, VectorStore
-
-
-class Retriever(Protocol):
-    """Anything that ranks chunks for a query: dense, keyword (BM25) or hybrid."""
-
-    @property
-    def name(self) -> str: ...
-
-    def retrieve(
-        self, query: str, k: int, where: MetadataFilter | None = None
-    ) -> list[SearchHit]: ...
 
 
 class DenseRetriever:

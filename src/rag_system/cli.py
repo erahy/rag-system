@@ -1,8 +1,8 @@
 """Command-line entry point.
 
 - ``python -m rag_system ingest <path>``: load and chunk files, print counts and failures.
-- ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment, print its
-  metrics and optionally append the record to a results file.
+- ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment (dense, BM25
+  or hybrid), print its metrics and optionally append the record to a results file.
 """
 
 import argparse
@@ -14,7 +14,13 @@ from typing import TextIO
 from pydantic import ValidationError
 
 from rag_system.chunking import build_chunker
-from rag_system.config import ChunkingSettings, ChunkingStrategy, Settings
+from rag_system.config import (
+    ChunkingSettings,
+    ChunkingStrategy,
+    RetrievalMethod,
+    RetrievalSettings,
+    Settings,
+)
 from rag_system.embeddings import build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
@@ -48,14 +54,29 @@ def _parser() -> argparse.ArgumentParser:
         "evaluate",
         help="Run a retrieval experiment on a corpus and a JSONL dataset; print the metrics.",
         description=(
-            "Ingests every file in CORPUS (all must load), chunks and indexes it with the "
-            "configured embedder (RAG_EMBEDDINGS__*) in the exact in-memory store, and scores "
-            "the DATASET queries."
+            "Ingests every file in CORPUS (all must load), chunks and indexes it with the chosen "
+            "retriever and scores the DATASET queries. Dense retrieval uses the configured "
+            "embedder (RAG_EMBEDDINGS__*) and the exact in-memory store; hybrid fuses dense and "
+            "BM25 rankings with reciprocal rank fusion."
         ),
     )
     evaluate.add_argument("corpus", type=Path, help="Directory of documents to index.")
     evaluate.add_argument("dataset", type=Path, help="JSONL file of judged queries.")
     _add_chunking_options(evaluate)
+    evaluate.add_argument(
+        "--retriever",
+        choices=[method.value for method in RetrievalMethod],
+        default=RetrievalMethod.DENSE.value,
+        help="Retrieval method (default: %(default)s).",
+    )
+    evaluate.add_argument("--bm25-k1", type=float, help="BM25 k1 (bm25 and hybrid; default 1.2).")
+    evaluate.add_argument("--bm25-b", type=float, help="BM25 b (bm25 and hybrid; default 0.75).")
+    evaluate.add_argument("--rrf-k", type=int, help="RRF rank offset (hybrid; default 60).")
+    evaluate.add_argument(
+        "--candidate-depth",
+        type=int,
+        help="Results each retriever contributes before fusion (hybrid; default 50).",
+    )
     evaluate.add_argument(
         "--k",
         type=int,
@@ -88,6 +109,19 @@ def _chunking_settings(args: argparse.Namespace) -> ChunkingSettings:
     }
     values.update({key: value for key, value in overrides.items() if value is not None})
     return ChunkingSettings.model_validate(values)
+
+
+def _retrieval_settings(args: argparse.Namespace) -> RetrievalSettings:
+    values: dict[str, object] = {"method": args.retriever}
+    groups = {
+        "bm25": {"k1": args.bm25_k1, "b": args.bm25_b},
+        "fusion": {"rrf_k": args.rrf_k, "candidate_depth": args.candidate_depth},
+    }
+    for group, options in groups.items():
+        given = {key: value for key, value in options.items() if value is not None}
+        if given:
+            values[group] = given
+    return RetrievalSettings.model_validate(values)
 
 
 def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -130,6 +164,7 @@ def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     try:
         chunking = _chunking_settings(args)
+        retrieval = _retrieval_settings(args)
         embedding_settings = Settings().embeddings
     except ValidationError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
@@ -143,7 +178,7 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"error: {exc}", file=err)
         return EXIT_USAGE
 
-    embedder = build_embedder(embedding_settings)
+    embedder = build_embedder(embedding_settings) if retrieval.uses_embeddings else None
     try:
         record = run_experiment(
             args.corpus,
@@ -152,6 +187,7 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             embedder=embedder,
             dataset_path=args.dataset,
             k_values=args.k,
+            retrieval=retrieval,
         )
     except ExperimentError as exc:
         print(f"error: {exc}", file=err)

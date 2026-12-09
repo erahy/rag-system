@@ -43,9 +43,18 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   filter) and `InMemoryVectorStore`, exact brute-force cosine search. A store is bound to one
   embedding model and dimension and refuses vectors from another. It is meant for tests, small
   corpora and as the exact reference for evaluation; pgvector is the planned persistent store.
-- **Baseline retrieval** (`rag_system.retrieval`): a `Retriever` protocol and
-  `DenseRetriever(embedder, store)`, which indexes chunks and returns the nearest ones for a
-  query. Keyword and hybrid retrievers will implement the same protocol.
+- **Retrieval** (`rag_system.retrieval`): three retrievers behind one `Retriever` protocol
+  (`retrieve(query, k, where)`, best first, ties broken by chunk id, same metadata and
+  `document_id` filters):
+  - `DenseRetriever(embedder, store)`: indexes chunks in a vector store and returns the
+    nearest ones for a query.
+  - `BM25Retriever(k1=1.2, b=0.75)`: Okapi BM25 over an in-memory inverted index. Tokens are
+    casefolded runs of letters and digits, with no stemming or stop words. Chunks that share no
+    term with the query are not returned.
+  - `HybridRetriever([dense, bm25], rrf_k=60, candidate_depth=50)`: reciprocal rank fusion of
+    two or more retrievers; each contributes its top `max(k, candidate_depth)` results.
+
+  See `docs/adr/0005-keyword-and-hybrid-retrieval.md`.
 - **Retrieval evaluation** (`rag_system.evaluation`): Recall@k, Precision@k, MRR and graded
   nDCG@k, plus a JSONL dataset format and `evaluate_retrieval(retriever, dataset)`, which
   returns per-query metrics (with found and missed evidence) and means. Queries are judged by
@@ -63,13 +72,13 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   baselines below. A test re-runs every recorded baseline and requires identical metrics.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
-  prints its metrics (`--output results.jsonl` appends the record).
+  prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
+  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--output results.jsonl` appends the record).
 
 ## Planned (not implemented yet)
 
-pgvector storage (Docker), document-level metadata filters, BM25 keyword retrieval and hybrid
-fusion, reranking (each measured against the recorded dense baseline), answer
-evaluation (groundedness, relevance), LLM generation with citations, a FastAPI API,
+pgvector storage (Docker), document-level metadata filters, reranking (measured against the
+recorded baselines), answer evaluation (groundedness, relevance), LLM generation with citations, a FastAPI API,
 observability and Docker packaging.
 
 ## Setup
@@ -152,29 +161,36 @@ print(report.summary())
 {"id": "q1", "query": "install python homebrew macos", "passages": [{"text": "Install Python with Homebrew", "grade": 2}]}
 ```
 
-## Benchmark: dense baseline on the Driftwood set
+## Benchmark: the Driftwood set
 
 Run one configuration and record it:
 
 ```powershell
-.venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/corpus benchmarks/driftwood/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --output benchmarks/driftwood/results.jsonl
+.venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/corpus benchmarks/driftwood/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --retriever bm25 --output benchmarks/driftwood/results.jsonl
 ```
 
-Recorded in `benchmarks/driftwood/results.jsonl` (hashing embedder, 256 dimensions, exact
-in-memory search, 7 documents, 31 queries):
+Recorded in `benchmarks/driftwood/results.jsonl` (7 documents, 31 queries). Dense is the
+hashing embedder (256 dimensions) with exact in-memory search; BM25 uses k1 = 1.2, b = 0.75;
+hybrid is reciprocal rank fusion of those two (k = 60, 50 candidates each):
 
-| Chunking | Size / overlap | Chunks | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
-|---|---|---|---|---|---|---|---|
-| recursive | 1000 / 150 | 13 | 0.242 | 0.774 | 0.952 | 0.539 | 0.486 |
-| recursive | 300 / 50 | 43 | 0.210 | 0.548 | 0.726 | 0.425 | 0.398 |
-| fixed | 300 / 50 | 41 | 0.274 | 0.565 | 0.742 | 0.434 | 0.403 |
-| markdown | 300 / 50 | 46 | 0.274 | 0.581 | 0.742 | 0.468 | 0.451 |
+| Retriever | Chunking | Size / overlap | Chunks | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
+|---|---|---|---|---|---|---|---|---|
+| dense | recursive | 1000 / 150 | 13 | 0.242 | 0.774 | 0.952 | 0.539 | 0.486 |
+| bm25 | recursive | 1000 / 150 | 13 | 0.742 | 1.000 | 1.000 | 0.844 | 0.882 |
+| hybrid | recursive | 1000 / 150 | 13 | 0.645 | 1.000 | 1.000 | 0.778 | 0.809 |
+| dense | recursive | 300 / 50 | 43 | 0.210 | 0.548 | 0.726 | 0.425 | 0.398 |
+| dense | fixed | 300 / 50 | 41 | 0.274 | 0.565 | 0.742 | 0.434 | 0.403 |
+| dense | markdown | 300 / 50 | 46 | 0.274 | 0.581 | 0.742 | 0.468 | 0.451 |
+| bm25 | markdown | 300 / 50 | 46 | 0.581 | 0.839 | 0.903 | 0.722 | 0.756 |
+| hybrid | markdown | 300 / 50 | 46 | 0.371 | 0.726 | 0.823 | 0.587 | 0.587 |
 
-How to read it: the hashing embedder matches tokens, not meaning, so these are the floor that
-keyword, hybrid and reranking runs must beat. The 1000-character rows score higher partly
-because the corpus is only 13 chunks at that size (ten results cover most of it); compare runs
-with similar chunk counts. The set is small and synthetic, so differences of a few hundredths
-are within what one query changes (1/31 = 0.032).
+How to read it: on markdown 300/50, BM25 beats the hashing dense baseline by about 0.3 in
+Recall@1 and MRR, roughly ten queries' worth, so it is not noise even on 31 queries (one query
+moves a mean by 1/31 = 0.032). Hybrid lands between the two: the hashing embedder matches
+tokens without idf weighting, so fusing it with equal weight pulls BM25's ranking down; with a
+semantic embedder the result may differ, and that run has not been made. The 1000-character
+rows score higher partly because the corpus is only 13 chunks at that size (ten results cover
+most of it); compare runs with similar chunk counts.
 
 ## Layout
 
@@ -186,7 +202,7 @@ src/rag_system/
   chunking/        Chunker protocol, strategies, factory
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
   storage/         VectorStore protocol, exact in-memory store
-  retrieval/       Retriever protocol, dense baseline retriever
+  retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
@@ -196,5 +212,6 @@ docs/adr/          architecture decision records
 
 See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundaries and
 `docs/adr/0002-embedding-providers.md` for the embedding design and
-`docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation, and
-`docs/adr/0004-experiment-records.md` for experiment records and the benchmark.
+`docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation,
+`docs/adr/0004-experiment-records.md` for experiment records and the benchmark, and
+`docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion.
