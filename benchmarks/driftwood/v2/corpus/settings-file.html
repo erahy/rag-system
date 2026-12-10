@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>The Driftwood settings file</title>
+</head>
+<body>
+  <h1>The Driftwood settings file</h1>
+
+  <p>Since release 2.3.0, settings can also be kept in a TOML file. Driftwood reads
+  <code>driftwood.toml</code> from the working directory, or the file named by
+  <code>DRIFTWOOD_CONFIG</code>. Arguments to <code>Queue(...)</code> win over environment
+  variables, and environment variables win over the settings file.</p>
+
+  <h2>[database]</h2>
+  <p><code>path</code>: location of the database file, as <code>DRIFTWOOD_DB_PATH</code>.</p>
+  <p><code>busy_timeout_ms</code>: lock wait in milliseconds before a write gives up; default
+  5000.</p>
+  <p><code>wal_autocheckpoint</code>: the write-ahead log is merged into the database once it
+  reaches this many pages; default 1000 pages.</p>
+  <p><code>journal_size_limit_mb</code>: after a checkpoint the WAL file is truncated to at most
+  this size; default 64.</p>
+  <p><code>synchronous</code>: <code>NORMAL</code> (the default) or <code>FULL</code>. FULL
+  survives a power cut without losing the last committed job, at roughly half the enqueue
+  throughput.</p>
+
+  <h2>[worker]</h2>
+  <p><code>heartbeat_interval_ms</code>: how often a worker renews the leases it holds; default
+  10000.</p>
+  <p><code>heartbeat_grace_ms</code>: how late a renewal may be before the worker reports E2107;
+  default 5000.</p>
+  <p><code>max_workers</code>: upper bound on registered worker processes per database; default
+  64.</p>
+  <p><code>prefetch</code>: how many jobs a worker claims in one transaction; default 1. Higher
+  values save round trips for short tasks but hold leases on jobs that have not started.</p>
+  <p><code>shutdown_grace_seconds</code>: time allowed for running tasks after SIGTERM, as
+  <code>DRIFTWOOD_SHUTDOWN_GRACE_SECONDS</code>; default 25.</p>
+
+  <h2>[retention]</h2>
+  <p><code>finished_job_days</code>: age at which finished jobs are deleted; default 7.</p>
+  <p><code>dead_letter_days</code>: age at which dead-lettered jobs are deleted, as
+  <code>DRIFTWOOD_DEAD_LETTER_DAYS</code>; default 14.</p>
+  <p><code>cleanup_interval_minutes</code>: minutes between two runs of the cleanup task;
+  default 60.</p>
+
+  <h2>[metrics]</h2>
+  <p><code>port</code>: port of the metrics server, as <code>DRIFTWOOD_METRICS_PORT</code>;
+  default 9464.</p>
+  <p><code>bind_address</code>: interface the metrics server binds to; default 127.0.0.1, so
+  metrics are not exposed outside the host. Set it to 0.0.0.0 to let a scraper on another
+  machine reach it.</p>
+
+  <h2>Example</h2>
+  <pre>[database]
+path = "/var/lib/app/driftwood.db"
+synchronous = "FULL"
+
+[worker]
+prefetch = 4</pre>
+</body>
+</html>

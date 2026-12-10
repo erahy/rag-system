@@ -68,8 +68,10 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   so two records can be checked for comparability before their metrics are compared. Records
   are appended to a JSON Lines results file. See `docs/adr/0004-experiment-records.md`.
 - **Benchmark** (`benchmarks/driftwood/`): a small synthetic corpus (documentation for a
-  fictional job queue, in Markdown, text and HTML), 31 judged queries and the recorded
-  baselines below. A test re-runs every recorded baseline and requires identical metrics.
+  fictional job queue, in Markdown, text and HTML) in two fingerprinted versions: v1 (7
+  documents, 31 judged queries) and v2 (`v2/`: 11 documents, 64 queries mixing exact-identifier
+  and paraphrased questions), each with its recorded baselines. A test re-runs every recorded
+  baseline of both versions and requires identical metrics.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
@@ -163,11 +165,39 @@ print(report.summary())
 
 ## Benchmark: the Driftwood set
 
+Two versions, each with its own corpus, queries and results file. v2 was added beside v1 rather
+than editing it, so the v1 rows stay comparable and replayable (ADR 0006). Record new runs on
+v2.
+
 Run one configuration and record it:
 
 ```powershell
-.venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/corpus benchmarks/driftwood/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --retriever bm25 --output benchmarks/driftwood/results.jsonl
+.venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/v2/corpus benchmarks/driftwood/v2/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --retriever bm25 --output benchmarks/driftwood/v2/results.jsonl
 ```
+
+### v2
+
+Recorded in `benchmarks/driftwood/v2/results.jsonl` (11 documents, 64 queries: the 31 v1
+queries, 20 that name an exact identifier such as `E1042`, `--max-jobs` or
+`wal_autocheckpoint`, and 13 paraphrased so that they share no word with their evidence apart
+from function words). Same retriever settings as v1 below:
+
+| Retriever | Chunking | Size / overlap | Chunks | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
+|---|---|---|---|---|---|---|---|---|
+| dense | markdown | 300 / 50 | 93 | 0.227 | 0.469 | 0.531 | 0.356 | 0.346 |
+| bm25 | markdown | 300 / 50 | 93 | 0.477 | 0.750 | 0.797 | 0.624 | 0.630 |
+| hybrid | markdown | 300 / 50 | 93 | 0.375 | 0.625 | 0.695 | 0.513 | 0.509 |
+| dense | recursive | 1000 / 150 | 27 | 0.211 | 0.578 | 0.789 | 0.431 | 0.375 |
+| bm25 | recursive | 1000 / 150 | 27 | 0.508 | 0.828 | 0.875 | 0.672 | 0.671 |
+| hybrid | recursive | 1000 / 150 | 27 | 0.391 | 0.773 | 0.875 | 0.591 | 0.562 |
+
+By group on markdown 300/50 (Recall@5): BM25 finds all 20 identifier passages (dense 0.675),
+and every method is near the floor on the 13 paraphrased queries (dense 0.077, BM25 0.231).
+The only embedder available for these runs is the token-hashing baseline, so "dense" is a
+lexical baseline without idf, not a semantic retriever; the paraphrased group is there for the
+first semantic-embedder run. ADR 0006 has the per-group table.
+
+### v1
 
 Recorded in `benchmarks/driftwood/results.jsonl` (7 documents, 31 queries). Dense is the
 hashing embedder (256 dimensions) with exact in-memory search; BM25 uses k1 = 1.2, b = 0.75;
@@ -213,5 +243,6 @@ docs/adr/          architecture decision records
 See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundaries and
 `docs/adr/0002-embedding-providers.md` for the embedding design and
 `docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation,
-`docs/adr/0004-experiment-records.md` for experiment records and the benchmark, and
-`docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion.
+`docs/adr/0004-experiment-records.md` for experiment records and the benchmark,
+`docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion, and
+`docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version.

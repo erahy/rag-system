@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 import shutil
 from pathlib import Path
 
@@ -26,11 +27,23 @@ from rag_system.evaluation import (
 )
 from rag_system.evaluation.experiment import corpus_fingerprint, dataset_fingerprint
 from rag_system.ingestion import ingest_directory
+from rag_system.retrieval.keyword import tokenize
 
 BENCHMARK = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood"
 CORPUS = BENCHMARK / "corpus"
 QUERIES = BENCHMARK / "queries.jsonl"
 RESULTS = BENCHMARK / "results.jsonl"
+V2 = BENCHMARK / "v2"
+
+# Each version keeps its own corpus/, queries.jsonl and results.jsonl (see ADR 0006).
+VERSIONS = {"v1": BENCHMARK, "v2": V2}
+
+# A v2 query id names how it was written: "id-" asks for an exact identifier that its evidence
+# contains, "para-" shares no word with its evidence except the ones below.
+IDENTIFIER = re.compile(r"--?[a-z][\w-]*|\b[A-Z]{3,}\b|\w*\d[\w.]*|\w+(?:[_.]\w+)+")
+FUNCTION_WORDS = frozenset(
+    {"a", "an", "and", "for", "in", "is", "it", "of", "on", "or", "the", "to"}
+)
 
 
 def run_cli(*argv: str) -> tuple[int, str, str]:
@@ -55,13 +68,14 @@ def experiment(
     )
 
 
+@pytest.mark.parametrize("version", sorted(VERSIONS))
 class TestCommittedBenchmark:
-    def test_every_passage_occurs_in_exactly_one_document(self) -> None:
-        documents = ingest_directory(CORPUS)
+    def test_every_passage_occurs_in_exactly_one_document(self, version: str) -> None:
+        documents = ingest_directory(VERSIONS[version] / "corpus")
         assert documents.failures == []
         texts = {Path(d.source).name: normalize_for_match(d.text) for d in documents.documents}
         problems = []
-        for query in load_dataset(QUERIES):
+        for query in load_dataset(VERSIONS[version] / "queries.jsonl"):
             for passage in query.passages:
                 needle = normalize_for_match(passage.text)
                 found = [name for name, text in texts.items() if needle in text]
@@ -69,13 +83,16 @@ class TestCommittedBenchmark:
                     problems.append((query.id, passage.text, found))
         assert problems == []
 
-    def test_passages_are_shorter_than_the_smallest_recorded_chunk_size(self) -> None:
-        smallest = min(r.chunking.chunk_size for r in load_records(RESULTS))
-        longest = max(len(p.text) for q in load_dataset(QUERIES) for p in q.passages)
+    def test_passages_are_shorter_than_the_smallest_recorded_chunk_size(self, version: str) -> None:
+        root = VERSIONS[version]
+        smallest = min(r.chunking.chunk_size for r in load_records(root / "results.jsonl"))
+        longest = max(len(p.text) for q in load_dataset(root / "queries.jsonl") for p in q.passages)
         assert longest < smallest // 2, "a passage split across chunks is found in neither"
 
-    def test_recorded_results_reproduce_exactly(self) -> None:
-        records = load_records(RESULTS)
+    def test_recorded_results_reproduce_exactly(self, version: str) -> None:
+        root = VERSIONS[version]
+        corpus, queries = root / "corpus", root / "queries.jsonl"
+        records = load_records(root / "results.jsonl")
         assert {r.retrieval.method for r in records} == set(RetrievalMethod)
         for recorded in records:
             embedder = None
@@ -83,11 +100,11 @@ class TestCommittedBenchmark:
                 assert recorded.embedding.model_name == "hashing-blake2b-256"
                 embedder = HashingEmbedder(dimensions=recorded.embedding.dimensions)
             rerun = run_experiment(
-                CORPUS,
-                load_dataset(QUERIES),
+                corpus,
+                load_dataset(queries),
                 chunking=recorded.chunking,
                 embedder=embedder,
-                dataset_path=QUERIES,
+                dataset_path=queries,
                 k_values=recorded.k_values,
                 retrieval=recorded.retrieval,
             )
@@ -96,6 +113,45 @@ class TestCommittedBenchmark:
             assert rerun.chunks == recorded.chunks, recorded.label()
             assert rerun.mean == recorded.mean, recorded.label()
             assert rerun.per_query == recorded.per_query, recorded.label()
+
+
+class TestDriftwoodV2:
+    def test_contains_every_v1_document_and_query_unchanged(self) -> None:
+        v1 = {Path(d.source).name: d.text for d in ingest_directory(CORPUS).documents}
+        v2 = {Path(d.source).name: d.text for d in ingest_directory(V2 / "corpus").documents}
+        assert {name: v2.get(name) for name in v1} == v1
+        assert len(v2) > len(v1)
+        v1_queries = load_dataset(QUERIES)
+        assert load_dataset(V2 / "queries.jsonl")[: len(v1_queries)] == v1_queries
+
+    def test_new_queries_are_labelled_by_how_they_were_written(self) -> None:
+        v1_ids = {q.id for q in load_dataset(QUERIES)}
+        new = [q for q in load_dataset(V2 / "queries.jsonl") if q.id not in v1_ids]
+        assert new
+        assert all(q.id.startswith(("id-", "para-")) for q in new)
+        assert {q.id.split("-")[0] for q in new} == {"id", "para"}
+
+    def test_identifier_queries_name_an_identifier_their_evidence_contains(self) -> None:
+        problems = []
+        for query in load_dataset(V2 / "queries.jsonl"):
+            if not query.id.startswith("id-"):
+                continue
+            evidence = " ".join(normalize_for_match(p.text) for p in query.passages)
+            names = IDENTIFIER.findall(query.query)
+            if not any(name.casefold() in evidence for name in names):
+                problems.append((query.id, names))
+        assert problems == []
+
+    def test_paraphrased_queries_share_no_word_with_their_evidence(self) -> None:
+        problems = []
+        for query in load_dataset(V2 / "queries.jsonl"):
+            if not query.id.startswith("para-"):
+                continue
+            evidence = {token for p in query.passages for token in tokenize(p.text)}
+            shared = (set(tokenize(query.query)) & evidence) - FUNCTION_WORDS
+            if shared:
+                problems.append((query.id, sorted(shared)))
+        assert problems == []
 
 
 class TestFingerprints:

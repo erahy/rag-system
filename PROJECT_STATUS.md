@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-09 (session 5)
+Last updated: 2026-12-10 (session 6)
 
 ## Objective
 
@@ -55,15 +55,16 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Not started |
-| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, committed Driftwood benchmark with 31 queries; no answer metrics) |
-| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, 4 dense, 2 BM25 and 2 hybrid recorded runs; `--retriever`; no rerank runs yet) |
+| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); no answer metrics) |
+| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; no rerank runs yet) |
 | 11 | Generation and citations | Not started |
 | 12 | API and observability | Not started |
 | 13 | Integration testing | Not started |
-| 14 | Documentation and deployment | Partial (README with benchmark table, ADRs 0001-0004; no Docker) |
+| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables, ADRs 0001-0006; no Docker) |
 
-Delivery schedule position: end of Week 1 (Foundations, Dec 3–9). On track; hybrid retrieval
-(Week 3) and experimentation (Week 4) are ahead of plan. Risk: pgvector needs Docker, which did not answer
+Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
+(Week 3) and experimentation (Week 4) are ahead of plan. Generation (the basic end-to-end path for
+Week 2) is not started and is now the main schedule risk alongside pgvector. Risk: pgvector needs Docker, which did not answer
 on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider and a key.
 
 ## Completed tasks
@@ -96,12 +97,17 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   replay), `evaluate --retriever dense|bm25|hybrid` with `--bm25-k1 --bm25-b --rrf-k
   --candidate-depth`, four recorded BM25/hybrid rows, ADR 0005.
 
+- 2026-12-10: Driftwood v2 benchmark (`benchmarks/driftwood/v2/`): v1's 7 documents byte-identical
+  plus 4 invented identifier-heavy documents (error codes, CLI flags, `driftwood.toml` keys,
+  upgrade notes), 64 judged queries (31 v1 + 20 `id-` + 13 `para-`), six recorded rows; tests
+  enforce v1 ⊂ v2, identifier presence for `id-` queries and zero word overlap for `para-`
+  queries, and replay every v1 and v2 row exactly; ADR 0006.
+
 ## Remaining tasks
 
 - pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
 - Reranking with configurable models.
-- A larger evaluation set (31 queries: one query moves a mean by ~0.03); answer groundedness
-  and relevance.
+- Answer groundedness and relevance metrics (retrieval set is now 64 queries on v2).
 - Context assembly, citations, LLM generation behind a provider abstraction.
 - FastAPI API, structured logging, retries, Docker.
 
@@ -136,9 +142,19 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   than semantics. Hybrid has not been measured with a semantic embedder (none available here).
 - The hybrid candidate depth (50) exceeds the benchmark's chunk counts (46 and 13), so every
   recorded hybrid run fuses full rankings; depth has not been exercised as a cut-off.
+- Driftwood v2 (markdown 300/50): BM25 R@5 0.750 / MRR 0.630, hybrid 0.625 / 0.509, dense-hashing
+  0.469 / 0.346. Every method is near the floor on the 13 `para-` queries (best R@5 0.231),
+  which only a semantic embedder can address; one `para-` query moves that group's mean by ~0.077.
+- Query type in v2 is carried only by the id prefix (`id-` / `para-`), because the dataset
+  format rejects extra fields; the tests enforce what each prefix promises.
+- PostgreSQL 16 is installed natively on this PC, but without the pgvector extension, so it is
+  not a Docker-free route yet.
 - BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-10: `pytest` 432 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
+36 source files) clean. `evaluate` run for the six v2 rows; all 14 recorded rows replay exactly.
 
 2026-12-09: `pytest` 425 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
 36 source files) clean. `evaluate --retriever bm25|hybrid` run for the four recorded rows.
@@ -175,24 +191,25 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   idf; RRF instead of score blending (no score calibration across retrievers); retrieval
   settings stored in experiment records.
 
+- ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
+  v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
+
 ## Recommended next tasks
 
-1. Grow the Driftwood benchmark (more documents with exact identifiers and error codes, ~60
-   queries) so retriever differences exceed one query's weight (~0.03 today).
-2. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic baseline, recorded
-   against BM25 and hybrid; a cross-encoder or hosted reranker behind the same protocol when a
-   model server is available.
+1. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic baseline, recorded on
+   Driftwood v2 against BM25 and hybrid; a cross-encoder or hosted reranker behind the same
+   protocol when a model server is available.
+2. Generation with citations behind an OpenAI-compatible chat client (user decision 2026-12-09:
+   OpenAI-compatible first, local Ollama as the target), reusing the shape of the orchestrator's
+   provider (done 2026-12-10). This is the Week 2 end-to-end gap.
 3. pgvector store implementing `VectorStore` (docker compose, integration tests that skip without
    `RAG_DATABASE_URL`) once Docker runs on this machine.
-4. Generation with citations behind an OpenAI-compatible chat client (user decision 2026-12-09:
-   OpenAI-compatible first, local Ollama as the target for real runs), after the orchestrator
-   and browser-agent providers.
 
 ## Exact next step
 
-Grow the benchmark without invalidating recorded rows: Driftwood's corpus and dataset are
-fingerprinted, so extend it as a new version (`benchmarks/driftwood/v2/` or a new set) with 3-4
-more documents containing exact identifiers (error codes, config keys, versions) and ~60 judged
-queries mixing exact-term and paraphrased questions. Keep v1 and its rows replayable; record
-dense, BM25 and hybrid on markdown 300/50 and recursive 1000/150 for v2; note the choice in
-ADR 0006. Then start the `Reranker` protocol.
+Add `src/rag_system/reranking/`: a `Reranker` protocol (`rerank(query, hits, top_k) -> hits` with new
+scores, original rank kept) and a deterministic, clearly labelled baseline reranker (e.g. exact
+query-term / identifier coverage over the candidate chunk text); wire `evaluate --reranker` with
+a candidate depth, store the reranker settings in `ExperimentRecord` (schema v3, v1/v2 rows still
+replay), and record BM25+rerank and hybrid+rerank on Driftwood v2 markdown 300/50 and recursive
+1000/150. Keep the existing rows untouched.

@@ -1,0 +1,61 @@
+Driftwood command-line reference
+================================
+
+Every command accepts the global options below. Run "driftwood <command> --help" for a summary
+of one command.
+
+Global options
+
+  --db PATH            database file to open; overrides DRIFTWOOD_DB_PATH.
+  --config PATH        settings file to read instead of driftwood.toml in the working directory.
+  --log-format FORMAT  text (the default) or json, one object per line.
+  -q, --quiet          print errors only.
+
+driftwood worker
+
+Starts a worker process that claims and runs jobs until it is stopped.
+
+  --queues NAMES       comma-separated queue names, highest precedence first; default "default".
+  --concurrency N      threads in this process; overrides DRIFTWOOD_CONCURRENCY.
+  --max-jobs N         stop after N jobs so that a supervisor starts a fresh process, which
+                       returns leaked memory to the operating system.
+  --burst              process every ready job, then exit instead of waiting for new ones.
+  --import MODULE      import MODULE before starting so that its tasks are registered; may be
+                       given more than once.
+
+driftwood inspect
+
+Prints the number of jobs per queue and state.
+
+  --json               print the counts as one JSON document.
+  --job ID             show one job with each attempt, its duration and its error code.
+
+driftwood purge
+
+Deletes ready jobs from one queue without running them. Running and dead-lettered jobs are
+never purged.
+
+  --queue NAME         the queue to purge; required.
+  --older-than AGE     only jobs enqueued more than AGE ago, for example 12h or 7d.
+  --dry-run            print how many jobs would be deleted and delete nothing.
+
+driftwood dead requeue
+
+  --all                requeue every dead-lettered job instead of a single id.
+  --queue NAME         with --all, requeue only the jobs of this queue.
+
+driftwood backup
+
+  --pages-per-step N   pages copied in each step of the online backup; default 256. Smaller
+                       steps hold the read lock for shorter periods but take longer overall.
+  --force              overwrite the destination if it exists.
+
+driftwood vacuum
+
+  --into PATH          write a compacted copy to PATH and leave the original file untouched.
+
+driftwood doctor
+
+Checks the environment: SQLite version, WAL support and file permissions. It also warns when the
+database sits in a folder that a cloud client synchronises. The command exits with status 0 when
+every check passes and status 2 when any check warns.
