@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-10 (session 6)
+Last updated: 2026-12-11 (session 7)
 
 ## Objective
 
@@ -34,11 +34,18 @@ src/rag_system/
                    by evidence passages, evaluate_retrieval -> RetrievalReport, experiment.py
                    (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
                    retrieval settings, schema v2; v1 records load as dense; append/load JSONL)
+  generation/      ChatModel protocol (sync), OpenAICompatibleChatModel (httpx, retries, strict
+                   response checks incl. finish_reason=length), ScriptedChatModel (deterministic
+                   test double, not an LLM), assemble_context (rank-numbered passages under a
+                   character budget, dropped passages listed), prompt with an explicit
+                   insufficient-context reply, parse_citations ([n] -> chunk id + exact offsets,
+                   invalid markers reported), generate_answer -> Answer, build_chat_model
+  _http.py         retry helpers shared by the embedding and chat clients
+  cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars]
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
-Planned modules (not built): pgvector store, reranking,
-generation, api.
+Planned modules (not built): pgvector store, reranking, api.
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
 `doc.text[chunk.start:chunk.end] == chunk.text`; citations will be built on these offsets.
@@ -57,14 +64,15 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 8 | Reranking | Not started |
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); no answer metrics) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; no rerank runs yet) |
-| 11 | Generation and citations | Not started |
+| 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Not started |
 | 13 | Integration testing | Not started |
-| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables, ADRs 0001-0006; no Docker) |
+| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables and an `ask` section, ADRs 0001-0007; no Docker) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
-(Week 3) and experimentation (Week 4) are ahead of plan. Generation (the basic end-to-end path for
-Week 2) is not started and is now the main schedule risk alongside pgvector. Risk: pgvector needs Docker, which did not answer
+(Week 3) and experimentation (Week 4) are ahead of plan. As of 2026-12-11 the end-to-end path
+(ingest -> BM25 -> context -> chat model -> cited answer) exists in code; it has only run against a
+mocked server and the scripted double, so a live model run is the remaining Week 2 gap. Risk: pgvector needs Docker, which did not answer
 on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider and a key.
 
 ## Completed tasks
@@ -103,15 +111,29 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   enforce v1 ⊂ v2, identifier presence for `id-` queries and zero word overlap for `para-`
   queries, and replay every v1 and v2 row exactly; ADR 0006.
 
+- 2026-12-11: generation package (see architecture), `generation` settings group
+  (`RAG_GENERATION__*`, Ollama-style default base URL, SecretStr key), `ask` CLI command (BM25 by
+  default, exit 2 when no model is configured or the server is unreachable, exit 1 on server
+  errors, sources relative to the corpus folder), `_http.py` retry helpers now shared with the
+  embedder (error details mask an echoed key), `build_retriever` made public, 77 new tests,
+  ADR 0007. Chosen over the planned reranker because the Week 2 milestone is a basic end-to-end
+  path; reranking moves to next.
+
 ## Remaining tasks
 
 - pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
 - Reranking with configurable models.
 - Answer groundedness and relevance metrics (retrieval set is now 64 queries on v2).
-- Context assembly, citations, LLM generation behind a provider abstraction.
+- A live generation run (prompt wording and citation-following by a real model are unverified).
+- Answer groundedness / citation-correctness metrics over the benchmark.
 - FastAPI API, structured logging, retries, Docker.
 
 ## Known bugs and limitations
+
+- Generation has never run against a live chat server (no Ollama, no API key on this PC); only
+  `httpx.MockTransport` and `ScriptedChatModel`. Whether real models follow the `[n]` format is
+  unknown. The context budget counts characters, not tokens. A truncated reply
+  (`finish_reason=length`) is an error rather than a partial answer.
 
 - PDF page boundaries are not mapped to character offsets yet (no page numbers in citations).
 - Setext Markdown headings (`===` / `---` underlines) are not recognised by the markdown chunker.
@@ -153,6 +175,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Test status
 
+2026-12-11: `pytest` 509 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
+47 source files) clean. README Python generation example run (scripted model); `ask` against a
+closed port exits 2 without a traceback. No live model run.
+
 2026-12-10: `pytest` 432 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
 36 source files) clean. `evaluate` run for the six v2 rows; all 14 recorded rows replay exactly.
 
@@ -191,19 +217,22 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   idf; RRF instead of score blending (no score calibration across retrievers); retrieval
   settings stored in experiment records.
 
+- ADR 0007: sync `ChatModel` like `Embedder`; passages numbered by rank and cut at the first one
+  over the budget (numbers = ranks, no gaps); no model call without context; invalid citation
+  markers reported, not dropped; truncated replies rejected; scripted double not offered by the CLI.
+
 - ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
   v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
 
 ## Recommended next tasks
 
-1. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic baseline, recorded on
-   Driftwood v2 against BM25 and hybrid; a cross-encoder or hosted reranker behind the same
-   protocol when a model server is available.
-2. Generation with citations behind an OpenAI-compatible chat client (user decision 2026-12-09:
-   OpenAI-compatible first, local Ollama as the target), reusing the shape of the orchestrator's
-   provider (done 2026-12-10). This is the Week 2 end-to-end gap.
-3. pgvector store implementing `VectorStore` (docker compose, integration tests that skip without
-   `RAG_DATABASE_URL`) once Docker runs on this machine.
+1. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic, clearly labelled
+   baseline, recorded on Driftwood v2 against BM25 and hybrid (deferred from 2026-12-11).
+2. A live `ask` run against Ollama once a model server exists here (user action: install Ollama and
+   pull a model); then an answer-quality evaluation (citation correctness, groundedness) over the
+   Driftwood queries.
+3. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
+   PostgreSQL 16).
 
 ## Exact next step
 
@@ -212,4 +241,4 @@ scores, original rank kept) and a deterministic, clearly labelled baseline reran
 query-term / identifier coverage over the candidate chunk text); wire `evaluate --reranker` with
 a candidate depth, store the reranker settings in `ExperimentRecord` (schema v3, v1/v2 rows still
 replay), and record BM25+rerank and hybrid+rerank on Driftwood v2 markdown 300/50 and recursive
-1000/150. Keep the existing rows untouched.
+1000/150. Keep the existing rows untouched. Then let `ask` take `--reranker`.
