@@ -14,13 +14,11 @@ from typing import Annotated, Self
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
+from rag_system._http import backoff_delay, error_detail, is_retryable, retry_after
 from rag_system.embeddings.base import Vector, validate_texts
 from rag_system.embeddings.errors import EmbeddingProviderError, EmbeddingResponseError
 
 logger = logging.getLogger(__name__)
-
-_MAX_BACKOFF_SECONDS = 30.0
-_ERROR_BODY_LIMIT = 300
 
 type FiniteFloat = Annotated[float, Field(strict=True, allow_inf_nan=False)]
 
@@ -36,35 +34,6 @@ class _EmbeddingResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     data: list[_EmbeddingItem]
-
-
-def _is_retryable(status_code: int) -> bool:
-    return status_code == 429 or status_code >= 500
-
-
-def _error_detail(response: httpx.Response) -> str:
-    try:
-        body = response.json()
-    except ValueError:
-        return response.text[:_ERROR_BODY_LIMIT]
-    if isinstance(body, dict):
-        error = body.get("error")
-        if isinstance(error, dict) and isinstance(error.get("message"), str):
-            return str(error["message"])[:_ERROR_BODY_LIMIT]
-        if isinstance(error, str):
-            return error[:_ERROR_BODY_LIMIT]
-    return response.text[:_ERROR_BODY_LIMIT]
-
-
-def _retry_after(response: httpx.Response) -> float | None:
-    header = response.headers.get("Retry-After")
-    if header is None:
-        return None
-    try:
-        seconds = float(header)
-    except ValueError:
-        return None
-    return seconds if seconds >= 0 else None
 
 
 class OpenAICompatibleEmbedder:
@@ -98,6 +67,7 @@ class OpenAICompatibleEmbedder:
         self._max_retries = max_retries
         self._backoff = backoff
         self._sleep = sleep
+        self._api_key = api_key
         headers = {"Accept": "application/json"}
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key.get_secret_value()}"
@@ -156,18 +126,17 @@ class OpenAICompatibleEmbedder:
                 continue
             if response.is_success:
                 return response
-            if not _is_retryable(response.status_code) or attempt >= self._max_retries:
+            if not is_retryable(response.status_code) or attempt >= self._max_retries:
                 raise EmbeddingProviderError(
                     f"{self._url} returned HTTP {response.status_code} after {attempt + 1} "
-                    f"attempt(s): {_error_detail(response)}",
+                    f"attempt(s): {error_detail(response, self._api_key)}",
                     status_code=response.status_code,
                 )
-            self._wait(attempt, _retry_after(response), f"HTTP {response.status_code}")
+            self._wait(attempt, retry_after(response), f"HTTP {response.status_code}")
             attempt += 1
 
-    def _wait(self, attempt: int, retry_after: float | None, reason: str) -> None:
-        delay = retry_after if retry_after is not None else self._backoff * 2**attempt
-        delay = min(delay, _MAX_BACKOFF_SECONDS)
+    def _wait(self, attempt: int, server_delay: float | None, reason: str) -> None:
+        delay = backoff_delay(attempt, self._backoff, server_delay)
         logger.warning(
             "embedding request failed (%s); retry %d/%d in %.2fs",
             reason,

@@ -162,7 +162,7 @@ def run_experiment(
 
     chunker = build_chunker(chunking)
     chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
-    retriever = _build_retriever(retrieval, embedder, chunks)
+    retriever = build_retriever(retrieval, embedder, chunks)
     report = evaluate_retrieval(retriever, dataset, k_values=k_values)
     embedding = (
         EmbeddingDescription(model_name=embedder.model_name, dimensions=embedder.dimensions)
@@ -198,12 +198,18 @@ def run_experiment(
     )
 
 
-def _build_retriever(
+def build_retriever(
     settings: RetrievalSettings, embedder: Embedder | None, chunks: Sequence[Chunk]
 ) -> Retriever:
+    """Index ``chunks`` with the configured method (dense and hybrid use exact in-memory search).
+
+    Raises:
+        ValueError: the method needs an embedder and ``embedder`` is ``None``.
+    """
     dense: DenseRetriever | None = None
     if settings.uses_embeddings:
-        assert embedder is not None
+        if embedder is None:
+            raise ValueError(f"{settings.method.value} retrieval needs an embedder")
         store = InMemoryVectorStore(model_name=embedder.model_name, dimensions=embedder.dimensions)
         dense = DenseRetriever(embedder, store)
         dense.index(chunks)

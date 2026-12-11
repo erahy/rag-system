@@ -3,6 +3,8 @@
 - ``python -m rag_system ingest <path>``: load and chunk files, print counts and failures.
 - ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment (dense, BM25
   or hybrid), print its metrics and optionally append the record to a results file.
+- ``python -m rag_system ask <corpus> "<question>"``: retrieve passages from a corpus, ask the
+  configured chat model (``RAG_GENERATION__*``) and print the answer with numbered citations.
 """
 
 import argparse
@@ -17,6 +19,7 @@ from rag_system.chunking import build_chunker
 from rag_system.config import (
     ChunkingSettings,
     ChunkingStrategy,
+    GenerationSettings,
     RetrievalMethod,
     RetrievalSettings,
     Settings,
@@ -31,12 +34,22 @@ from rag_system.evaluation import (
     load_dataset,
     run_experiment,
 )
+from rag_system.evaluation.experiment import build_retriever
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES
-from rag_system.ingestion import ingest_path
+from rag_system.generation import (
+    Answer,
+    ChatProviderError,
+    GenerationError,
+    build_chat_model,
+    generate_answer,
+)
+from rag_system.ingestion import ingest_directory, ingest_path
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_USAGE = 2
+EXIT_NO_MODEL = 2
+"""``ask``: no chat model is configured, or its server could not be reached."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -63,20 +76,7 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument("corpus", type=Path, help="Directory of documents to index.")
     evaluate.add_argument("dataset", type=Path, help="JSONL file of judged queries.")
     _add_chunking_options(evaluate)
-    evaluate.add_argument(
-        "--retriever",
-        choices=[method.value for method in RetrievalMethod],
-        default=RetrievalMethod.DENSE.value,
-        help="Retrieval method (default: %(default)s).",
-    )
-    evaluate.add_argument("--bm25-k1", type=float, help="BM25 k1 (bm25 and hybrid; default 1.2).")
-    evaluate.add_argument("--bm25-b", type=float, help="BM25 b (bm25 and hybrid; default 0.75).")
-    evaluate.add_argument("--rrf-k", type=int, help="RRF rank offset (hybrid; default 60).")
-    evaluate.add_argument(
-        "--candidate-depth",
-        type=int,
-        help="Results each retriever contributes before fusion (hybrid; default 50).",
-    )
+    _add_retrieval_options(evaluate, default=RetrievalMethod.DENSE)
     evaluate.add_argument(
         "--k",
         type=int,
@@ -87,7 +87,47 @@ def _parser() -> argparse.ArgumentParser:
     evaluate.add_argument(
         "--output", type=Path, help="Append the experiment record to this JSONL file."
     )
+
+    ask = commands.add_parser(
+        "ask",
+        help="Answer a question from a corpus with the configured chat model, with citations.",
+        description=(
+            "Ingests every file in CORPUS, retrieves the top passages for QUESTION (BM25 by "
+            "default) and asks the chat model configured by RAG_GENERATION__* (an "
+            "OpenAI-compatible server such as Ollama) to answer from them with [n] citations. "
+            "Exits with code 2 if no chat model is configured or its server cannot be reached."
+        ),
+    )
+    ask.add_argument("corpus", type=Path, help="Directory of documents to answer from.")
+    ask.add_argument("question", help="The question to answer.")
+    _add_chunking_options(ask)
+    _add_retrieval_options(ask, default=RetrievalMethod.BM25)
+    ask.add_argument(
+        "--top-k", type=int, help="Passages to retrieve (default from RAG_GENERATION__TOP_K)."
+    )
+    ask.add_argument(
+        "--context-chars",
+        type=int,
+        help="Context budget in characters (default from RAG_GENERATION__CONTEXT_CHAR_BUDGET).",
+    )
     return parser
+
+
+def _add_retrieval_options(command: argparse.ArgumentParser, *, default: RetrievalMethod) -> None:
+    command.add_argument(
+        "--retriever",
+        choices=[method.value for method in RetrievalMethod],
+        default=default.value,
+        help="Retrieval method (default: %(default)s).",
+    )
+    command.add_argument("--bm25-k1", type=float, help="BM25 k1 (bm25 and hybrid; default 1.2).")
+    command.add_argument("--bm25-b", type=float, help="BM25 b (bm25 and hybrid; default 0.75).")
+    command.add_argument("--rrf-k", type=int, help="RRF rank offset (hybrid; default 60).")
+    command.add_argument(
+        "--candidate-depth",
+        type=int,
+        help="Results each retriever contributes before fusion (hybrid; default 50).",
+    )
 
 
 def _add_chunking_options(command: argparse.ArgumentParser) -> None:
@@ -226,6 +266,110 @@ def _print_record(record: ExperimentRecord, out: TextIO) -> None:
         print(f"queries with missed passages: {len(record.missed)}", file=out)
 
 
+def _generation_settings(args: argparse.Namespace) -> GenerationSettings:
+    values = Settings().generation.model_dump()
+    overrides = {"top_k": args.top_k, "context_char_budget": args.context_chars}
+    values.update({key: value for key, value in overrides.items() if value is not None})
+    return GenerationSettings.model_validate(values)
+
+
+def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    if not args.question.strip():
+        print("error: the question must not be empty", file=err)
+        return EXIT_USAGE
+    try:
+        chunking = _chunking_settings(args)
+        retrieval = _retrieval_settings(args)
+        generation = _generation_settings(args)
+        embedding_settings = Settings().embeddings
+    except ValidationError as exc:
+        print(f"error: invalid settings:\n{exc}", file=err)
+        return EXIT_USAGE
+    corpus: Path = args.corpus
+    if not corpus.is_dir():
+        print(f"error: {corpus} is not a directory", file=err)
+        return EXIT_USAGE
+    try:
+        chat_model = build_chat_model(generation)
+    except ValueError as exc:
+        print(f"error: no chat model configured: {exc}", file=err)
+        return EXIT_NO_MODEL
+
+    embedder = build_embedder(embedding_settings) if retrieval.uses_embeddings else None
+    try:
+        ingested = ingest_directory(corpus)
+        for failure in ingested.failures:
+            print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
+        if not ingested.documents:
+            print(f"error: {corpus} contains no loadable documents", file=err)
+            return EXIT_USAGE
+        chunker = build_chunker(chunking)
+        chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
+        retriever = build_retriever(retrieval, embedder, chunks)
+        answer = generate_answer(
+            args.question,
+            retriever,
+            chat_model,
+            {document.id: document for document in ingested.documents},
+            generation,
+            source_root=corpus,
+        )
+    except ChatProviderError as exc:
+        if exc.status_code is None:
+            print(
+                f"error: could not reach the chat model server ({exc}). Start an "
+                "OpenAI-compatible server (for example Ollama) or set RAG_GENERATION__BASE_URL.",
+                file=err,
+            )
+            return EXIT_NO_MODEL
+        print(f"error: chat model request failed: {exc}", file=err)
+        return EXIT_FAILURES
+    except GenerationError as exc:
+        print(f"error: generation failed: {exc}", file=err)
+        return EXIT_FAILURES
+    except EmbeddingError as exc:
+        print(f"error: embedding failed: {exc}", file=err)
+        return EXIT_FAILURES
+    finally:
+        for client in (chat_model, embedder):
+            close = getattr(client, "close", None)
+            if callable(close):
+                close()
+
+    _print_answer(answer, out)
+    return EXIT_OK
+
+
+def _print_answer(answer: Answer, out: TextIO) -> None:
+    print(answer.text, file=out)
+    print("", file=out)
+    print(f"model: {answer.model}  retriever: {answer.retriever}", file=out)
+    if answer.citations:
+        print("citations:", file=out)
+        for citation in answer.citations:
+            print(
+                f"  [{citation.number}] {citation.label}  chars {citation.start}-{citation.end}  "
+                f"chunk {citation.chunk_id[:12]}",
+                file=out,
+            )
+    if answer.invalid_markers:
+        numbers = ", ".join(f"[{number}]" for number in answer.invalid_markers)
+        print(
+            f"warning: the answer cites {numbers}, which match no passage "
+            f"(passages are [1]-[{len(answer.context)}])",
+            file=out,
+        )
+    if answer.uncited:
+        print("warning: the answer has no citations; treat it as unsupported", file=out)
+    if not answer.model_called:
+        print("note: no passage fitted the context, so the model was not asked", file=out)
+    print(
+        f"context: {len(answer.context)} passage(s) used, {len(answer.dropped)} dropped "
+        "over the character budget",
+        file=out,
+    )
+
+
 def main(
     argv: Sequence[str] | None = None, out: TextIO | None = None, err: TextIO | None = None
 ) -> int:
@@ -234,4 +378,6 @@ def main(
         return _ingest(args, out or sys.stdout, err or sys.stderr)
     if args.command == "evaluate":
         return _evaluate(args, out or sys.stdout, err or sys.stderr)
+    if args.command == "ask":
+        return _ask(args, out or sys.stdout, err or sys.stderr)
     raise AssertionError(f"unhandled command {args.command!r}")

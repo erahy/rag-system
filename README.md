@@ -72,16 +72,28 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   documents, 31 judged queries) and v2 (`v2/`: 11 documents, 64 queries mixing exact-identifier
   and paraphrased questions), each with its recorded baselines. A test re-runs every recorded
   baseline of both versions and requires identical metrics.
+- **Generation with citations** (`rag_system.generation`): a synchronous `ChatModel` protocol
+  (`complete(messages) -> str`) with `OpenAICompatibleChatModel`, an HTTP client for
+  `POST {base_url}/chat/completions` (OpenAI, Ollama, vLLM, LM Studio) with the same retry,
+  validation and key handling as the embeddings client. `generate_answer` retrieves the top
+  chunks, numbers them `[1]..[n]` within a character budget (lower-ranked passages that do not
+  fit are dropped and reported), asks the model to answer only from them with `[n]` markers or
+  reply "I don't know based on the provided context.", and maps every marker back to the chunk's
+  document and exact character span. Out-of-range markers and answers without citations are
+  reported, not hidden. `ScriptedChatModel` is a deterministic test double that replays canned
+  replies; it is not a language model. See `docs/adr/0007-generation-and-citations.md`.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
-  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--output results.jsonl` appends the record).
+  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--output results.jsonl` appends the record);
+  `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
+  (BM25 by default).
 
 ## Planned (not implemented yet)
 
 pgvector storage (Docker), document-level metadata filters, reranking (measured against the
-recorded baselines), answer evaluation (groundedness, relevance), LLM generation with citations, a FastAPI API,
-observability and Docker packaging.
+recorded baselines), answer evaluation (groundedness, relevance), streaming and token-aware
+context budgets for generation, a FastAPI API, observability and Docker packaging.
 
 ## Setup
 
@@ -111,6 +123,15 @@ Copy `.env.example` to `.env` to change the defaults.
 | `RAG_EMBEDDINGS__BATCH_SIZE` | `64` | Texts per request (1 to 2048) |
 | `RAG_EMBEDDINGS__TIMEOUT` | `30` | Request timeout in seconds |
 | `RAG_EMBEDDINGS__MAX_RETRIES` | `3` | Retries on 429, 5xx and network errors (0 to 10) |
+| `RAG_GENERATION__PROVIDER` | `openai_compatible` | Chat model provider |
+| `RAG_GENERATION__MODEL` | unset | Chat model name; required by `ask` |
+| `RAG_GENERATION__BASE_URL` | `http://localhost:11434/v1` | API base URL (`/chat/completions` is appended); default is local Ollama |
+| `RAG_GENERATION__API_KEY` | unset | Bearer token; leave unset for local servers |
+| `RAG_GENERATION__TIMEOUT` | `60` | Request timeout in seconds |
+| `RAG_GENERATION__MAX_RETRIES` | `2` | Retries on 429, 5xx and network errors (0 to 10) |
+| `RAG_GENERATION__TEMPERATURE` | `0` | Sampling temperature (0 to 2) |
+| `RAG_GENERATION__CONTEXT_CHAR_BUDGET` | `6000` | Characters of numbered passages sent per question |
+| `RAG_GENERATION__TOP_K` | `5` | Chunks retrieved per question (1 to 50) |
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,
@@ -131,6 +152,58 @@ For example, a local Ollama server with `nomic-embed-text` would use
 
 # Regenerate the PDF test fixture (tests/fixtures/sample.pdf) after changing its builder
 .venv\Scripts\python -m tests.pdf_builder
+```
+
+## Answering questions with citations
+
+No live language model has been run in this repository yet: the chat client is tested only
+against mocked HTTP (`httpx.MockTransport`), and the end-to-end tests use `ScriptedChatModel`,
+which replays canned replies. The commands below show how to point `ask` at a local Ollama
+server; their output depends on the model.
+
+```powershell
+# Once: ollama pull llama3.1:8b  (any chat model your server has works)
+$env:RAG_GENERATION__MODEL = "llama3.1:8b"
+.venv\Scripts\python -m rag_system ask benchmarks\driftwood\corpus "What happens to a job when its worker process dies mid-task?"
+.venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --retriever hybrid --top-k 8
+```
+
+`ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`)
+and warnings for markers that name no passage, answers without citations, and passages dropped
+over the budget. It exits with code 2 and a one-line message when no chat model is configured
+or its server cannot be reached, and with code 1 when the server answers with an error.
+
+The pipeline can also be driven from Python. This example runs without a model server because
+the reply is scripted; it shows the citation checks, not answer quality:
+
+```python
+from pathlib import Path
+
+from rag_system.chunking import build_chunker
+from rag_system.config import ChunkingSettings, GenerationSettings
+from rag_system.generation import ScriptedChatModel, generate_answer
+from rag_system.ingestion import ingest_directory
+from rag_system.retrieval import BM25Retriever
+
+corpus = Path("benchmarks/driftwood/corpus")
+documents = ingest_directory(corpus).documents
+chunker = build_chunker(ChunkingSettings())
+retriever = BM25Retriever()
+retriever.index([chunk for document in documents for chunk in chunker.chunk(document)])
+
+# A canned reply, NOT a language model.
+model = ScriptedChatModel(["The lease expires and the job becomes ready again [1]. [7]"])
+answer = generate_answer(
+    "What happens to a job when its worker process dies mid-task?",
+    retriever,
+    model,
+    {document.id: document for document in documents},
+    GenerationSettings(),
+    source_root=corpus,
+)
+for citation in answer.citations:
+    print(citation.number, citation.label, citation.start, citation.end)  # 1 overview.md 0 979
+print(answer.invalid_markers, answer.uncited)  # [7] False: only 5 passages were sent
 ```
 
 ## Evaluating retrieval
@@ -234,6 +307,8 @@ src/rag_system/
   storage/         VectorStore protocol, exact in-memory store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
+  generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
+                   context assembly, prompt, citation parsing, generate_answer
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
 benchmarks/        committed evaluation corpora, datasets and recorded results
@@ -244,5 +319,6 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0002-embedding-providers.md` for the embedding design and
 `docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation,
 `docs/adr/0004-experiment-records.md` for experiment records and the benchmark,
-`docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion, and
-`docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version.
+`docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion,
+`docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version, and
+`docs/adr/0007-generation-and-citations.md` for generation and citations.

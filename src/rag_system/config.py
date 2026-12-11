@@ -96,6 +96,25 @@ class RetrievalSettings(BaseModel):
         return self.method is not RetrievalMethod.BM25
 
 
+def _check_http_url(value: str) -> str:
+    value = value.strip().rstrip("/")
+    if not value.startswith(("http://", "https://")):
+        raise ValueError("base_url must start with http:// or https://")
+    return value
+
+
+def _blank_to_none(value: str | None) -> str | None:
+    if value is None or not value.strip():
+        return None
+    return value.strip()
+
+
+def _blank_secret_to_none(value: SecretStr | None) -> SecretStr | None:
+    if value is None or not value.get_secret_value().strip():
+        return None
+    return value
+
+
 class EmbeddingProvider(StrEnum):
     HASHING = "hashing"
     OPENAI_COMPATIBLE = "openai_compatible"
@@ -122,33 +141,58 @@ class EmbeddingSettings(BaseModel):
         default=3, ge=0, le=10, description="Retries after the first attempt on 429/5xx/network."
     )
 
-    @field_validator("base_url")
-    @classmethod
-    def _http_url(cls, value: str) -> str:
-        value = value.strip().rstrip("/")
-        if not value.startswith(("http://", "https://")):
-            raise ValueError("base_url must start with http:// or https://")
-        return value
-
-    @field_validator("model")
-    @classmethod
-    def _blank_model_is_unset(cls, value: str | None) -> str | None:
-        if value is None or not value.strip():
-            return None
-        return value.strip()
-
-    @field_validator("api_key")
-    @classmethod
-    def _blank_api_key_is_unset(cls, value: SecretStr | None) -> SecretStr | None:
-        if value is None or not value.get_secret_value().strip():
-            return None
-        return value
+    _http_url = field_validator("base_url")(_check_http_url)
+    _blank_model_is_unset = field_validator("model")(_blank_to_none)
+    _blank_api_key_is_unset = field_validator("api_key")(_blank_secret_to_none)
 
     @model_validator(mode="after")
     def _http_provider_needs_model(self) -> Self:
         if self.provider is EmbeddingProvider.OPENAI_COMPATIBLE and self.model is None:
             raise ValueError("model is required for the openai_compatible provider")
         return self
+
+
+class ChatProvider(StrEnum):
+    OPENAI_COMPATIBLE = "openai_compatible"
+
+
+class GenerationSettings(BaseModel):
+    """Chat model and context assembly for answer generation (``RAG_GENERATION__*``).
+
+    ``model`` may stay unset until generation is used; :func:`build_chat_model` requires it.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: ChatProvider = ChatProvider.OPENAI_COMPATIBLE
+    model: str | None = Field(
+        default=None, description="Chat model name sent to the provider (e.g. llama3.1:8b)."
+    )
+    base_url: str = Field(
+        default="http://localhost:11434/v1",
+        description="Base URL of an OpenAI-compatible API; requests go to "
+        "{base_url}/chat/completions. The default is a local Ollama server.",
+    )
+    api_key: SecretStr | None = Field(
+        default=None, description="Bearer token; leave unset for local servers that need none."
+    )
+    timeout: float = Field(default=60.0, gt=0, description="HTTP timeout in seconds.")
+    max_retries: int = Field(
+        default=2, ge=0, le=10, description="Retries after the first attempt on 429/5xx/network."
+    )
+    temperature: float = Field(
+        default=0.0, ge=0, le=2, allow_inf_nan=False, description="Sampling temperature."
+    )
+    context_char_budget: int = Field(
+        default=6000,
+        gt=0,
+        description="Maximum characters of numbered context passages sent with a question.",
+    )
+    top_k: int = Field(default=5, gt=0, le=50, description="Chunks retrieved per question.")
+
+    _http_url = field_validator("base_url")(_check_http_url)
+    _blank_model_is_unset = field_validator("model")(_blank_to_none)
+    _blank_api_key_is_unset = field_validator("api_key")(_blank_secret_to_none)
 
 
 class Settings(BaseSettings):
@@ -163,3 +207,4 @@ class Settings(BaseSettings):
 
     chunking: ChunkingSettings = ChunkingSettings()
     embeddings: EmbeddingSettings = EmbeddingSettings()
+    generation: GenerationSettings = GenerationSettings()
