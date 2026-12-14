@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-11 (session 7)
+Last updated: 2026-12-14 (session 8)
 
 ## Objective
 
@@ -30,10 +30,15 @@ src/rag_system/
   retrieval/       Retriever protocol (base.py), DenseRetriever (embedder + store, mismatch
                    refused), BM25Retriever (in-memory inverted index, Lucene idf, no stemming),
                    HybridRetriever (reciprocal rank fusion over 2+ retrievers)
+  reranking/       Reranker protocol (rerank(query, hits, top_k) -> RerankedHit with the first-stage
+                   rank and score kept), LexicalCoverageReranker (deterministic term / identifier
+                   coverage baseline, not a model), RerankingRetriever (any Retriever + Reranker,
+                   itself a Retriever), build_reranker
   evaluation/      metrics (Recall@k, Precision@k, MRR, graded nDCG@k), JSONL datasets judged
                    by evidence passages, evaluate_retrieval -> RetrievalReport, experiment.py
                    (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
-                   retrieval settings, schema v2; v1 records load as dense; append/load JSONL)
+                   retrieval and reranking settings, schema v3; v1/v2 records still load and replay;
+                   append/load JSONL)
   generation/      ChatModel protocol (sync), OpenAICompatibleChatModel (httpx, retries, strict
                    response checks incl. finish_reason=length), ScriptedChatModel (deterministic
                    test double, not an LLM), assemble_context (rank-numbered passages under a
@@ -45,7 +50,7 @@ src/rag_system/
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
-Planned modules (not built): pgvector store, reranking, api.
+Planned modules (not built): pgvector store, api.
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
 `doc.text[chunk.start:chunk.end] == chunk.text`; citations will be built on these offsets.
@@ -61,13 +66,13 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 5 | Vector storage | Partial (VectorStore protocol + exact in-memory store; pgvector blocked on Docker this session) |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
-| 8 | Reranking | Not started |
+| 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; no model-backed reranker) |
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); no answer metrics) |
-| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; no rerank runs yet) |
+| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Not started |
 | 13 | Integration testing | Not started |
-| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables and an `ask` section, ADRs 0001-0007; no Docker) |
+| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables and an `ask` section, ADRs 0001-0008; no Docker) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
 (Week 3) and experimentation (Week 4) are ahead of plan. As of 2026-12-11 the end-to-end path
@@ -119,16 +124,33 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   ADR 0007. Chosen over the planned reranker because the Week 2 milestone is a basic end-to-end
   path; reranking moves to next.
 
+- 2026-12-14: `reranking` package (see architecture), `RerankingSettings` (`RAG_RERANKING__*`),
+  `--reranker lexical_coverage --rerank-depth N` on `evaluate` and `ask` (off by default; depth
+  without a reranker exits 2), `ExperimentRecord.reranking` (schema v3), four reranked rows recorded
+  on Driftwood v2 through the CLI with default settings (depth 20, identifier weight 2, nothing
+  tuned afterwards), earlier rows byte-identical, replay test extended, 54 new tests, ADR 0008.
+
 ## Remaining tasks
 
+- A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
 - pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
-- Reranking with configurable models.
 - Answer groundedness and relevance metrics (retrieval set is now 64 queries on v2).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Answer groundedness / citation-correctness metrics over the benchmark.
 - FastAPI API, structured logging, retries, Docker.
 
 ## Known bugs and limitations
+
+- The only reranker is a lexical baseline and it is not a general improvement. Driftwood v2,
+  BM25 markdown 300/50: MRR 0.630 -> 0.660 and R@1 0.477 -> 0.531, but R@5 0.750 -> 0.727;
+  recursive 1000/150: MRR 0.671 -> 0.686, R@5 0.828 -> 0.805. It helps identifier queries (`id-`
+  MRR about 0.77 -> 0.90) and hurts the natural-language v1 queries, because coverage has no idf
+  (common words count like rare ones). Paraphrase queries stay at the floor. Reranked hybrid gains
+  more (MRR +0.126 / +0.090) but never beats reranked BM25. One query moves a mean by 0.016.
+- Reranker details: no term frequency or stemming; a hyphen is a word boundary, so `--max-jobs`
+  also matches inside `--max-jobs-total`; a bare number in a question counts as an identifier;
+  depth 20 is a real cut-off only on the 93-chunk markdown runs; depth and weight were not varied;
+  no reranked rows on v1 or for dense.
 
 - Generation has never run against a live chat server (no Ollama, no API key on this PC); only
   `httpx.MockTransport` and `ScriptedChatModel`. Whether real models follow the `[n]` format is
@@ -174,6 +196,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-14: `pytest` 563 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
+52 source files) clean. `evaluate --reranker lexical_coverage` run for the four new v2 rows; all 18
+recorded rows replay exactly. No live model run (no model server or key on this PC).
 
 2026-12-11: `pytest` 509 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
 47 source files) clean. README Python generation example run (scripted model); `ask` against a
@@ -221,24 +247,33 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   over the budget (numbers = ranks, no gaps); no model call without context; invalid citation
   markers reported, not dropped; truncated replies rejected; scripted double not offered by the CLI.
 
+- ADR 0008: rerankers work over retrieved hits and only reorder candidates; reranking is off by
+  default and switched on per command; `retrieval` in a record still describes the first stage, so
+  a reranked row is compared with the row that has equal `retrieval` and `chunking`; the identifier
+  rule was fixed before the runs and is not the benchmark's own `id-` pattern.
+
 - ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
   v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
 
 ## Recommended next tasks
 
-1. Reranking: a `Reranker` protocol over retrieved hits plus a deterministic, clearly labelled
-   baseline, recorded on Driftwood v2 against BM25 and hybrid (deferred from 2026-12-11).
-2. A live `ask` run against Ollama once a model server exists here (user action: install Ollama and
-   pull a model); then an answer-quality evaluation (citation correctness, groundedness) over the
-   Driftwood queries.
-3. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
+1. FastAPI service (`/health`, `/ingest`, `/search`, `/ask`) over the existing pipeline with typed
+   request / response models and structured request logging (roadmap step 12).
+2. A model-backed reranker behind the `Reranker` protocol (an OpenAI-compatible / Jina-style HTTP
+   rerank endpoint, mocked-transport tests), measured against the lexical baseline once a server
+   exists.
+3. A live `ask` run against Ollama once a model server exists here (user action), then
+   answer-quality evaluation (citation correctness, groundedness) over the Driftwood queries.
+4. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
    PostgreSQL 16).
 
 ## Exact next step
 
-Add `src/rag_system/reranking/`: a `Reranker` protocol (`rerank(query, hits, top_k) -> hits` with new
-scores, original rank kept) and a deterministic, clearly labelled baseline reranker (e.g. exact
-query-term / identifier coverage over the candidate chunk text); wire `evaluate --reranker` with
-a candidate depth, store the reranker settings in `ExperimentRecord` (schema v3, v1/v2 rows still
-replay), and record BM25+rerank and hybrid+rerank on Driftwood v2 markdown 300/50 and recursive
-1000/150. Keep the existing rows untouched. Then let `ask` take `--reranker`.
+Add `src/rag_system/api/` with a FastAPI app factory `create_app(settings)`: an index built at
+startup from a configured corpus folder (ingest -> chunk -> BM25 by default, the retriever and
+optional reranker from settings), `GET /health`, `POST /search` (query, top_k, filters -> hits with
+source, offsets and scores) and `POST /ask` (-> answer, citations; 503 with a clear body when the
+chat model is unreachable). Typed errors map to HTTP statuses in one place; every request gets a
+request id and one structured JSON log line. Test with FastAPI's TestClient and `ScriptedChatModel`
+injected through the factory; add `fastapi` and `uvicorn` as dependencies and a
+`python -m rag_system serve` command.

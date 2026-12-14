@@ -19,14 +19,19 @@ v2 (`v2/`):
 - `queries.jsonl`: the 31 v1 queries unchanged, then 33 new ones. `id-` queries (20) name an
   exact identifier (error code, config key, CLI flag, version) that their evidence contains;
   `para-` queries (13) share no word with their evidence except function words.
-- `results.jsonl`: dense, BM25 and hybrid on markdown 300/50 and recursive 1000/150.
+- `results.jsonl`: dense, BM25 and hybrid on markdown 300/50 and recursive 1000/150, then BM25
+  and hybrid again with their top 20 candidates reranked by the lexical-coverage baseline
+  (ADR 0008).
 
 Rules kept by `tests/test_evaluation_experiment.py`, for both versions unless noted:
 
 - every passage occurs in exactly one document;
 - passages are shorter than half the smallest chunk size in the recorded results;
-- every recorded run (dense with the hashing embedder, BM25, hybrid) reproduces its metrics
-  exactly, and each retrieval method has at least one recorded run;
+- every recorded run (dense with the hashing embedder, BM25, hybrid, with or without the
+  reranker) reproduces its metrics exactly, and each retrieval method has at least one recorded
+  run;
+- every reranked v2 row has exactly one row without a reranker for the same retriever and
+  chunking to compare with;
 - v2 contains every v1 document and query unchanged, and each new v2 query keeps the rule of
   its `id-` or `para-` prefix.
 

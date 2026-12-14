@@ -134,10 +134,38 @@ def test_hybrid_retriever_option(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "retriever: rrf:k=60,depth=50[dense:hashing" in out
 
 
+def test_reranker_option_reranks_the_retrieved_passages(monkeypatch: pytest.MonkeyPatch) -> None:
+    question = "E2017 in the worker log"
+    v2_corpus = CORPUS.parent / "v2" / "corpus"
+    chunking = ["--strategy", "markdown", "--chunk-size", "300", "--chunk-overlap", "50"]
+
+    plain = ScriptedChatModel(["Answer [1]."])
+    use_model(monkeypatch, plain)
+    code, out, err = run("ask", str(v2_corpus), question, *chunking, "--top-k", "3")
+    assert code == EXIT_OK, err
+    assert "retriever: bm25:k1=1.2,b=0.75" in out
+
+    reranked = ScriptedChatModel(["Answer [1]."])
+    use_model(monkeypatch, reranked)
+    code, out, err = run(
+        "ask", str(v2_corpus), question, *chunking, "--top-k", "3", "--reranker",
+        "lexical_coverage", "--rerank-depth", "8",
+    )  # fmt: skip
+    assert code == EXIT_OK, err
+    assert "retriever: rerank:lexical-coverage:idw=2,depth=8[bm25:k1=1.2,b=0.75]" in out
+    assert "context: 3 passage(s) used" in out
+    # BM25 puts the section heading first; the reranker moves up the chunk that explains the code.
+    first_passage = "[1] source: error-codes.md | title: Error code reference\n"
+    assert first_passage + "## Lease and worker errors (E2xxx)" in plain.calls[0][1].content
+    assert first_passage + "E2017 means another worker" in reranked.calls[0][1].content
+
+
 @pytest.mark.parametrize(
     ("argv", "message"),
     [
         (["  "], "question must not be empty"),
+        ([QUESTION, "--rerank-depth", "5"], "--rerank-depth needs --reranker"),
+        ([QUESTION, "--reranker", "lexical_coverage", "--rerank-depth", "0"], "invalid settings"),
         ([QUESTION, "--top-k", "0"], "invalid settings"),
         ([QUESTION, "--context-chars", "0"], "invalid settings"),
     ],

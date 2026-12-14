@@ -55,6 +55,16 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
     two or more retrievers; each contributes its top `max(k, candidate_depth)` results.
 
   See `docs/adr/0005-keyword-and-hybrid-retrieval.md`.
+- **Reranking** (`rag_system.reranking`): a `Reranker` protocol (`rerank(query, hits, top_k)`,
+  returning each hit with its new score and its first-stage rank and score) and
+  `RerankingRetriever(retriever, reranker, candidate_depth=20)`, which takes the top
+  `max(k, candidate_depth)` hits from any retriever, reranks them and returns `k`; it is itself a
+  `Retriever`, so evaluation and `ask` use it unchanged. The one reranker so far,
+  `LexicalCoverageReranker` (`lexical_coverage`), is a deterministic lexical baseline: the share
+  of the query's distinct terms a chunk contains, with exact identifier matches (`E1042`,
+  `--max-jobs`, `wal_autocheckpoint`) weighted double and ties left in first-stage order. It is
+  not a neural or cross-encoder model; it is the floor a model-backed reranker has to beat. See
+  `docs/adr/0008-reranking.md`.
 - **Retrieval evaluation** (`rag_system.evaluation`): Recall@k, Precision@k, MRR and graded
   nDCG@k, plus a JSONL dataset format and `evaluate_retrieval(retriever, dataset)`, which
   returns per-query metrics (with found and missed evidence) and means. Queries are judged by
@@ -70,8 +80,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 - **Benchmark** (`benchmarks/driftwood/`): a small synthetic corpus (documentation for a
   fictional job queue, in Markdown, text and HTML) in two fingerprinted versions: v1 (7
   documents, 31 judged queries) and v2 (`v2/`: 11 documents, 64 queries mixing exact-identifier
-  and paraphrased questions), each with its recorded baselines. A test re-runs every recorded
-  baseline of both versions and requires identical metrics.
+  and paraphrased questions), each with its recorded baselines (v2 also with reranked rows). A
+  test re-runs every recorded row of both versions and requires identical metrics.
 - **Generation with citations** (`rag_system.generation`): a synchronous `ChatModel` protocol
   (`complete(messages) -> str`) with `OpenAICompatibleChatModel`, an HTTP client for
   `POST {base_url}/chat/completions` (OpenAI, Ollama, vLLM, LM Studio) with the same retry,
@@ -85,14 +95,15 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
-  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--output results.jsonl` appends the record);
+  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` with
+  `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
-  (BM25 by default).
+  (BM25 by default, same retriever and reranker options).
 
 ## Planned (not implemented yet)
 
-pgvector storage (Docker), document-level metadata filters, reranking (measured against the
-recorded baselines), answer evaluation (groundedness, relevance), streaming and token-aware
+pgvector storage (Docker), document-level metadata filters, a model-backed reranker (measured
+against the recorded lexical baseline), answer evaluation (groundedness, relevance), streaming and token-aware
 context budgets for generation, a FastAPI API, observability and Docker packaging.
 
 ## Setup
@@ -132,6 +143,9 @@ Copy `.env.example` to `.env` to change the defaults.
 | `RAG_GENERATION__TEMPERATURE` | `0` | Sampling temperature (0 to 2) |
 | `RAG_GENERATION__CONTEXT_CHAR_BUDGET` | `6000` | Characters of numbered passages sent per question |
 | `RAG_GENERATION__TOP_K` | `5` | Chunks retrieved per question (1 to 50) |
+| `RAG_RERANKING__PROVIDER` | `lexical_coverage` | Reranker used when a command passes `--reranker` (lexical baseline, not a model) |
+| `RAG_RERANKING__CANDIDATE_DEPTH` | `20` | Candidates taken from the retriever and reranked (> 0) |
+| `RAG_RERANKING__IDENTIFIER_WEIGHT` | `2` | `lexical_coverage`: weight of an exact identifier match; a plain term weighs 1 |
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,
@@ -166,6 +180,7 @@ server; their output depends on the model.
 $env:RAG_GENERATION__MODEL = "llama3.1:8b"
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\corpus "What happens to a job when its worker process dies mid-task?"
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --retriever hybrid --top-k 8
+.venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --reranker lexical_coverage --rerank-depth 20
 ```
 
 `ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`)
@@ -248,6 +263,9 @@ Run one configuration and record it:
 .venv\Scripts\python -m rag_system evaluate benchmarks/driftwood/v2/corpus benchmarks/driftwood/v2/queries.jsonl --strategy markdown --chunk-size 300 --chunk-overlap 50 --retriever bm25 --output benchmarks/driftwood/v2/results.jsonl
 ```
 
+Add `--reranker lexical_coverage` (and optionally `--rerank-depth N`) to rerank the retriever's
+candidates before scoring.
+
 ### v2
 
 Recorded in `benchmarks/driftwood/v2/results.jsonl` (11 documents, 64 queries: the 31 v1
@@ -269,6 +287,53 @@ and every method is near the floor on the 13 paraphrased queries (dense 0.077, B
 The only embedder available for these runs is the token-hashing baseline, so "dense" is a
 lexical baseline without idf, not a semantic retriever; the paraphrased group is there for the
 first semantic-embedder run. ADR 0006 has the per-group table.
+
+#### Reranking (lexical baseline)
+
+The same BM25 and hybrid runs with their top 20 candidates reranked by `lexical_coverage`
+(identifier weight 2), recorded 2026-12-14 in the same file. This reranker is a deterministic
+term-matching heuristic, not a neural or cross-encoder model. The settings are its defaults,
+chosen before the runs; each configuration was run once and nothing was tuned afterwards. The
+rows without a reranker are repeated from the table above:
+
+| Retriever | Reranker | Chunking | Size / overlap | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
+|---|---|---|---|---|---|---|---|---|
+| bm25 | none | markdown | 300 / 50 | 0.477 | 0.750 | 0.797 | 0.624 | 0.630 |
+| bm25 | lexical_coverage, depth 20 | markdown | 300 / 50 | 0.531 | 0.727 | 0.797 | 0.644 | 0.660 |
+| hybrid | none | markdown | 300 / 50 | 0.375 | 0.625 | 0.695 | 0.513 | 0.509 |
+| hybrid | lexical_coverage, depth 20 | markdown | 300 / 50 | 0.531 | 0.695 | 0.727 | 0.610 | 0.635 |
+| bm25 | none | recursive | 1000 / 150 | 0.508 | 0.828 | 0.875 | 0.672 | 0.671 |
+| bm25 | lexical_coverage, depth 20 | recursive | 1000 / 150 | 0.539 | 0.805 | 0.906 | 0.683 | 0.686 |
+| hybrid | none | recursive | 1000 / 150 | 0.391 | 0.773 | 0.875 | 0.591 | 0.562 |
+| hybrid | lexical_coverage, depth 20 | recursive | 1000 / 150 | 0.492 | 0.789 | 0.891 | 0.656 | 0.652 |
+
+How to read it:
+
+- Over BM25 the result is mixed and small. Recall@1 rises by 0.055 and 0.031 and MRR by 0.030
+  and 0.015, while Recall@5 falls by 0.023 on both chunkings (one query moves a mean by 0.016,
+  so these are one to four queries' worth). Per query, on markdown 300/50 MRR improves for 9
+  queries and gets worse for 4; on recursive 1000/150 it improves for 11 and gets worse for 7.
+  That is not a clear win. Recall@10 can only change because 20 candidates are reranked, not
+  10: it is unchanged on markdown and two queries better on recursive.
+- The gain is all in the 20 identifier queries, where the exact-match weight does what it was
+  built for: MRR 0.768 to 0.900 on markdown 300/50 and 0.765 to 0.900 on recursive 1000/150.
+- It hurts the 31 natural-language v1 queries: MRR 0.739 to 0.715 and Recall@5 0.806 to 0.758
+  on markdown 300/50; MRR 0.824 to 0.753 and Recall@1 0.645 to 0.548 on recursive 1000/150.
+  Coverage has no idf, so common words count as much as rare ones. For "How do I create the
+  database tables for the first time?" on recursive 1000/150, a chunk matching `database`,
+  `first`, `for`, `how`, `the`, `time` (6 of 10 terms) passes the evidence chunk, which BM25 had
+  first and which matches `create`, `database`, `tables`, `the` (4 of 10).
+- Over hybrid the gain is larger (MRR 0.509 to 0.635 and 0.562 to 0.652), but hybrid here fuses
+  BM25 with the token-hashing baseline, so the reranker is mostly undoing the noise that fusion
+  added. Reranked hybrid is at or below reranked BM25 on every metric in the table, and its MRR
+  about matches (markdown) or trails (recursive) BM25 without a reranker.
+- The 13 paraphrased queries stay near the floor (Recall@5 0.154 or 0.231 in every row, one
+  query lower after reranking on recursive 1000/150); a term matcher cannot help there by
+  construction.
+
+So on this benchmark the lexical baseline is useful for identifier lookups and not as a general
+second stage. It is kept as the reference a model-backed reranker has to beat, measured on the
+same rows. ADR 0008 has the per-group table.
 
 ### v1
 
@@ -306,6 +371,7 @@ src/rag_system/
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
   storage/         VectorStore protocol, exact in-memory store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
+  reranking/       Reranker protocol, lexical-coverage baseline, RerankingRetriever, factory
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
   generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
                    context assembly, prompt, citation parsing, generate_answer
@@ -320,5 +386,6 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0003-retrieval-evaluation.md` for storage, retrieval and evaluation,
 `docs/adr/0004-experiment-records.md` for experiment records and the benchmark,
 `docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion,
-`docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version, and
-`docs/adr/0007-generation-and-citations.md` for generation and citations.
+`docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version,
+`docs/adr/0007-generation-and-citations.md` for generation and citations, and
+`docs/adr/0008-reranking.md` for reranking.

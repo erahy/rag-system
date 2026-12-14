@@ -2,9 +2,11 @@
 
 - ``python -m rag_system ingest <path>``: load and chunk files, print counts and failures.
 - ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment (dense, BM25
-  or hybrid), print its metrics and optionally append the record to a results file.
-- ``python -m rag_system ask <corpus> "<question>"``: retrieve passages from a corpus, ask the
-  configured chat model (``RAG_GENERATION__*``) and print the answer with numbered citations.
+  or hybrid, optionally reranked), print its metrics and optionally append the record to a
+  results file.
+- ``python -m rag_system ask <corpus> "<question>"``: retrieve (and optionally rerank) passages
+  from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
+  numbered citations.
 """
 
 import argparse
@@ -20,6 +22,8 @@ from rag_system.config import (
     ChunkingSettings,
     ChunkingStrategy,
     GenerationSettings,
+    RerankerProvider,
+    RerankingSettings,
     RetrievalMethod,
     RetrievalSettings,
     Settings,
@@ -70,7 +74,8 @@ def _parser() -> argparse.ArgumentParser:
             "Ingests every file in CORPUS (all must load), chunks and indexes it with the chosen "
             "retriever and scores the DATASET queries. Dense retrieval uses the configured "
             "embedder (RAG_EMBEDDINGS__*) and the exact in-memory store; hybrid fuses dense and "
-            "BM25 rankings with reciprocal rank fusion."
+            "BM25 rankings with reciprocal rank fusion. --reranker reorders the retriever's top "
+            "candidates before scoring."
         ),
     )
     evaluate.add_argument("corpus", type=Path, help="Directory of documents to index.")
@@ -93,8 +98,9 @@ def _parser() -> argparse.ArgumentParser:
         help="Answer a question from a corpus with the configured chat model, with citations.",
         description=(
             "Ingests every file in CORPUS, retrieves the top passages for QUESTION (BM25 by "
-            "default) and asks the chat model configured by RAG_GENERATION__* (an "
-            "OpenAI-compatible server such as Ollama) to answer from them with [n] citations. "
+            "default, optionally reranked with --reranker) and asks the chat model configured "
+            "by RAG_GENERATION__* (an OpenAI-compatible server such as Ollama) to answer from "
+            "them with [n] citations. "
             "Exits with code 2 if no chat model is configured or its server cannot be reached."
         ),
     )
@@ -127,6 +133,18 @@ def _add_retrieval_options(command: argparse.ArgumentParser, *, default: Retriev
         "--candidate-depth",
         type=int,
         help="Results each retriever contributes before fusion (hybrid; default 50).",
+    )
+    command.add_argument(
+        "--reranker",
+        choices=[provider.value for provider in RerankerProvider],
+        help="Rerank the retrieved candidates (default: no reranking). lexical_coverage is a "
+        "deterministic term-matching baseline, not a trained model.",
+    )
+    command.add_argument(
+        "--rerank-depth",
+        type=int,
+        help="Candidates taken from the retriever and reranked (needs --reranker; default from "
+        "RAG_RERANKING__CANDIDATE_DEPTH, 20).",
     )
 
 
@@ -162,6 +180,17 @@ def _retrieval_settings(args: argparse.Namespace) -> RetrievalSettings:
         if given:
             values[group] = given
     return RetrievalSettings.model_validate(values)
+
+
+def _reranking_settings(args: argparse.Namespace) -> RerankingSettings | None:
+    """``None`` unless ``--reranker`` was given; other parameters come from RAG_RERANKING__*."""
+    if args.reranker is None:
+        return None
+    values = Settings().reranking.model_dump()
+    values["provider"] = args.reranker
+    if args.rerank_depth is not None:
+        values["candidate_depth"] = args.rerank_depth
+    return RerankingSettings.model_validate(values)
 
 
 def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -202,9 +231,13 @@ def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
 
 def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    if args.rerank_depth is not None and args.reranker is None:
+        print("error: --rerank-depth needs --reranker", file=err)
+        return EXIT_USAGE
     try:
         chunking = _chunking_settings(args)
         retrieval = _retrieval_settings(args)
+        reranking = _reranking_settings(args)
         embedding_settings = Settings().embeddings
     except ValidationError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
@@ -228,6 +261,7 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             dataset_path=args.dataset,
             k_values=args.k,
             retrieval=retrieval,
+            reranking=reranking,
         )
     except ExperimentError as exc:
         print(f"error: {exc}", file=err)
@@ -277,9 +311,13 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if not args.question.strip():
         print("error: the question must not be empty", file=err)
         return EXIT_USAGE
+    if args.rerank_depth is not None and args.reranker is None:
+        print("error: --rerank-depth needs --reranker", file=err)
+        return EXIT_USAGE
     try:
         chunking = _chunking_settings(args)
         retrieval = _retrieval_settings(args)
+        reranking = _reranking_settings(args)
         generation = _generation_settings(args)
         embedding_settings = Settings().embeddings
     except ValidationError as exc:
@@ -305,7 +343,7 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             return EXIT_USAGE
         chunker = build_chunker(chunking)
         chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
-        retriever = build_retriever(retrieval, embedder, chunks)
+        retriever = build_retriever(retrieval, embedder, chunks, reranking)
         answer = generate_answer(
             args.question,
             retriever,

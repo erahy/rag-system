@@ -1,11 +1,11 @@
 """Reproducible retrieval experiments: one configuration, one corpus, one dataset, one record.
 
 :func:`run_experiment` ingests a corpus directory, chunks it, indexes it with the configured
-retriever (dense over the exact in-memory store, BM25, or a fusion of both), evaluates it on a
-dataset and returns an :class:`ExperimentRecord`. The record holds everything needed to compare
-runs and to tell whether two runs are comparable at all: fingerprints of the corpus and the
-dataset, the chunking, retrieval and embedding configuration, the package version, and the mean
-and per-query metrics.
+retriever (dense over the exact in-memory store, BM25, or a fusion of both, optionally followed
+by a reranker), evaluates it on a dataset and returns an :class:`ExperimentRecord`. The record
+holds everything needed to compare runs and to tell whether two runs are comparable at all:
+fingerprints of the corpus and the dataset, the chunking, retrieval, reranking and embedding
+configuration, the package version, and the mean and per-query metrics.
 
 Fingerprints are computed from content, not from file bytes or absolute paths, so a checkout
 with different line endings (``core.autocrlf``) or in another folder gets the same fingerprint:
@@ -15,7 +15,9 @@ with different line endings (``core.autocrlf``) or in another folder gets the sa
 - dataset: SHA-256 over the canonical JSON of the parsed queries.
 
 Records are appended to a JSON Lines file with :func:`append_record`, one line per run. Schema 1
-records predate the ``retrieval`` field and load as dense runs, which is what they were.
+records predate the ``retrieval`` field and load as dense runs, which is what they were. Schema 1
+and 2 records predate the ``reranking`` field and load without reranking, which is also what
+they were.
 """
 
 import hashlib
@@ -28,16 +30,22 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from rag_system import __version__
 from rag_system.chunking import build_chunker
-from rag_system.config import ChunkingSettings, RetrievalMethod, RetrievalSettings
+from rag_system.config import (
+    ChunkingSettings,
+    RerankingSettings,
+    RetrievalMethod,
+    RetrievalSettings,
+)
 from rag_system.embeddings.base import Embedder
 from rag_system.evaluation.dataset import EvalQuery
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES, evaluate_retrieval
 from rag_system.ingestion import ingest_directory
 from rag_system.models import Chunk, Document
+from rag_system.reranking import RerankingRetriever, build_reranker
 from rag_system.retrieval import BM25Retriever, DenseRetriever, HybridRetriever, Retriever
 from rag_system.storage import InMemoryVectorStore
 
-RECORD_SCHEMA_VERSION = 2
+RECORD_SCHEMA_VERSION = 3
 
 
 class ExperimentError(RuntimeError):
@@ -80,6 +88,9 @@ class ExperimentRecord(BaseModel):
     dataset: DatasetFingerprint
     chunking: ChunkingSettings
     retrieval: RetrievalSettings = RetrievalSettings()
+    reranking: RerankingSettings | None = Field(
+        default=None, description="None when the retriever's results were not reranked."
+    )
     embedding: EmbeddingDescription | None = Field(
         description="None when the retriever uses no embeddings (BM25)."
     )
@@ -138,11 +149,12 @@ def run_experiment(
     dataset_path: Path,
     k_values: Sequence[int] = DEFAULT_K_VALUES,
     retrieval: RetrievalSettings | None = None,
+    reranking: RerankingSettings | None = None,
 ) -> ExperimentRecord:
     """Ingest, chunk, index and evaluate; every corpus file must load.
 
     ``retrieval`` defaults to dense. ``embedder`` is required for dense and hybrid retrieval and
-    ignored for BM25.
+    ignored for BM25. ``reranking``, when given, reranks the retriever's candidates.
 
     Raises:
         ExperimentError: the corpus is not a directory, a file failed to load, or it is empty.
@@ -162,7 +174,7 @@ def run_experiment(
 
     chunker = build_chunker(chunking)
     chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
-    retriever = build_retriever(retrieval, embedder, chunks)
+    retriever = build_retriever(retrieval, embedder, chunks, reranking)
     report = evaluate_retrieval(retriever, dataset, k_values=k_values)
     embedding = (
         EmbeddingDescription(model_name=embedder.model_name, dimensions=embedder.dimensions)
@@ -186,6 +198,7 @@ def run_experiment(
         ),
         chunking=chunking,
         retrieval=retrieval,
+        reranking=reranking,
         embedding=embedding,
         chunks=len(chunks),
         k_values=report.k_values,
@@ -199,13 +212,29 @@ def run_experiment(
 
 
 def build_retriever(
-    settings: RetrievalSettings, embedder: Embedder | None, chunks: Sequence[Chunk]
+    settings: RetrievalSettings,
+    embedder: Embedder | None,
+    chunks: Sequence[Chunk],
+    reranking: RerankingSettings | None = None,
 ) -> Retriever:
     """Index ``chunks`` with the configured method (dense and hybrid use exact in-memory search).
+
+    With ``reranking``, the retriever is wrapped so that its candidates are reranked.
 
     Raises:
         ValueError: the method needs an embedder and ``embedder`` is ``None``.
     """
+    retriever = _first_stage_retriever(settings, embedder, chunks)
+    if reranking is None:
+        return retriever
+    return RerankingRetriever(
+        retriever, build_reranker(reranking), candidate_depth=reranking.candidate_depth
+    )
+
+
+def _first_stage_retriever(
+    settings: RetrievalSettings, embedder: Embedder | None, chunks: Sequence[Chunk]
+) -> Retriever:
     dense: DenseRetriever | None = None
     if settings.uses_embeddings:
         if embedder is None:

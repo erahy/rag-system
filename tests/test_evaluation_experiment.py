@@ -12,6 +12,8 @@ from rag_system.cli import EXIT_OK, EXIT_USAGE, main
 from rag_system.config import (
     ChunkingSettings,
     ChunkingStrategy,
+    RerankerProvider,
+    RerankingSettings,
     RetrievalMethod,
     RetrievalSettings,
 )
@@ -53,7 +55,10 @@ def run_cli(*argv: str) -> tuple[int, str, str]:
 
 
 def experiment(
-    corpus: Path = CORPUS, retrieval: RetrievalSettings | None = None, **chunking: object
+    corpus: Path = CORPUS,
+    retrieval: RetrievalSettings | None = None,
+    reranking: RerankingSettings | None = None,
+    **chunking: object,
 ) -> ExperimentRecord:
     settings = ChunkingSettings.model_validate(
         {"strategy": "recursive", "chunk_size": 300, "chunk_overlap": 50, **chunking}
@@ -65,6 +70,7 @@ def experiment(
         embedder=HashingEmbedder(dimensions=256),
         dataset_path=QUERIES,
         retrieval=retrieval,
+        reranking=reranking,
     )
 
 
@@ -107,6 +113,7 @@ class TestCommittedBenchmark:
                 dataset_path=queries,
                 k_values=recorded.k_values,
                 retrieval=recorded.retrieval,
+                reranking=recorded.reranking,
             )
             assert rerun.retriever == recorded.retriever, recorded.label()
             assert rerun.comparable_with(recorded), recorded.label()
@@ -116,6 +123,32 @@ class TestCommittedBenchmark:
 
 
 class TestDriftwoodV2:
+    def test_reranked_rows_are_recorded_beside_their_first_stage_baselines(self) -> None:
+        records = load_records(V2 / "results.jsonl")
+        reranked = [r for r in records if r.reranking is not None]
+        assert len(reranked) == 4
+        for record in reranked:
+            assert record.schema_version == 3
+            assert record.reranking == RerankingSettings(
+                provider=RerankerProvider.LEXICAL_COVERAGE, candidate_depth=20, identifier_weight=2
+            )
+            [baseline] = [
+                r
+                for r in records
+                if r.reranking is None
+                and r.retrieval == record.retrieval
+                and r.chunking == record.chunking
+            ]
+            assert record.comparable_with(baseline)
+            assert (
+                record.retriever == f"rerank:lexical-coverage:idw=2,depth=20[{baseline.retriever}]"
+            )
+        assert {(r.retrieval.method, r.chunking.strategy) for r in reranked} == {
+            (method, strategy)
+            for method in (RetrievalMethod.BM25, RetrievalMethod.HYBRID)
+            for strategy in (ChunkingStrategy.MARKDOWN, ChunkingStrategy.RECURSIVE)
+        }
+
     def test_contains_every_v1_document_and_query_unchanged(self) -> None:
         v1 = {Path(d.source).name: d.text for d in ingest_directory(CORPUS).documents}
         v2 = {Path(d.source).name: d.text for d in ingest_directory(V2 / "corpus").documents}
@@ -240,7 +273,8 @@ class TestRunExperiment:
         assert record.retriever == "bm25:k1=0.9,b=0.75"
         assert record.retrieval == retrieval
         assert record.embedding is None
-        assert record.schema_version == 2
+        assert record.schema_version == 3
+        assert record.reranking is None
 
     def test_hybrid_records_both_parts(self) -> None:
         record = experiment(retrieval=RetrievalSettings(method=RetrievalMethod.HYBRID))
@@ -275,6 +309,54 @@ class TestRunExperiment:
             record = ExperimentRecord.model_validate(row)
             assert record.retrieval == RetrievalSettings()
             assert record.retriever.startswith("dense:")
+
+    def test_schema_1_and_2_records_load_without_reranking(self) -> None:
+        for results in (RESULTS, V2 / "results.jsonl"):
+            rows = [
+                json.loads(line)
+                for line in results.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            old = [row for row in rows if row["schema_version"] < 3]
+            assert {row["schema_version"] for row in old} >= {2}
+            for row in old:
+                assert "reranking" not in row
+                record = ExperimentRecord.model_validate(row)
+                assert record.reranking is None
+                assert record.schema_version == row["schema_version"]
+                assert not record.retriever.startswith("rerank:")
+
+    def test_reranking_is_recorded_with_its_settings(self) -> None:
+        retrieval = RetrievalSettings(method=RetrievalMethod.BM25)
+        reranking = RerankingSettings(candidate_depth=15, identifier_weight=1.5)
+        record = experiment(retrieval=retrieval, reranking=reranking)
+        plain = experiment(retrieval=retrieval)
+        assert record.schema_version == 3
+        assert record.reranking == reranking
+        assert record.retrieval == retrieval
+        assert record.retriever == "rerank:lexical-coverage:idw=1.5,depth=15[bm25:k1=1.2,b=0.75]"
+        assert record.label() == f"{record.retriever} recursive size=300 overlap=50"
+        assert record.embedding is None
+        assert record.comparable_with(plain)
+        assert plain.reranking is None
+        assert json.loads(record.model_dump_json())["reranking"] == {
+            "provider": "lexical_coverage",
+            "candidate_depth": 15,
+            "identifier_weight": 1.5,
+        }
+        assert ExperimentRecord.model_validate_json(record.model_dump_json()) == record
+
+    def test_reranking_only_reorders_the_first_stage_candidates(self) -> None:
+        # With one candidate per requested result the reranker can reorder the ten BM25 hits but
+        # not change which ten they are, so recall at the deepest cut-off is unchanged.
+        retrieval = RetrievalSettings(method=RetrievalMethod.BM25)
+        plain = experiment(retrieval=retrieval)
+        reranked = experiment(retrieval=retrieval, reranking=RerankingSettings(candidate_depth=10))
+        assert {q: m["recall@10"] for q, m in reranked.per_query.items()} == {
+            q: m["recall@10"] for q, m in plain.per_query.items()
+        }
+        assert reranked.missed == plain.missed
+        assert reranked.per_query != plain.per_query
 
     def test_records_round_trip_through_a_results_file(self, tmp_path: Path) -> None:
         results = tmp_path / "out" / "results.jsonl"
@@ -329,6 +411,56 @@ class TestEvaluateCommand:
         assert hybrid["retrieval"]["fusion"] == {"rrf_k": 10, "candidate_depth": 20}
         assert hybrid["embedding"] == {"model_name": "hashing-blake2b-256", "dimensions": 256}
 
+    def test_reranker_options_wrap_the_retriever_and_are_recorded(self, tmp_path: Path) -> None:
+        output = tmp_path / "results.jsonl"
+        code, out, err = run_cli(
+            "evaluate", str(CORPUS), str(QUERIES), "--retriever", "bm25", "--reranker",
+            "lexical_coverage", "--rerank-depth", "15", "--output", str(output),
+        )  # fmt: skip
+        assert (code, err) == (EXIT_OK, "")
+        assert out.startswith(
+            "rerank:lexical-coverage:idw=2,depth=15[bm25:k1=1.2,b=0.75] recursive size=1000 "
+            "overlap=150\n"
+        )
+        [row] = (json.loads(line) for line in output.read_text("utf-8").splitlines())
+        assert row["schema_version"] == 3
+        assert row["reranking"] == {
+            "provider": "lexical_coverage",
+            "candidate_depth": 15,
+            "identifier_weight": 2.0,
+        }
+        assert row["retrieval"]["method"] == "bm25"
+
+    def test_reranker_defaults_come_from_the_environment(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        code, out, _ = run_cli("evaluate", str(CORPUS), str(QUERIES), "--reranker",
+                               "lexical_coverage")  # fmt: skip
+        assert code == EXIT_OK
+        assert out.startswith("rerank:lexical-coverage:idw=2,depth=20[dense:hashing-blake2b-256]")
+
+        monkeypatch.setenv("RAG_RERANKING__CANDIDATE_DEPTH", "12")
+        monkeypatch.setenv("RAG_RERANKING__IDENTIFIER_WEIGHT", "0.5")
+        code, out, _ = run_cli("evaluate", str(CORPUS), str(QUERIES), "--reranker",
+                               "lexical_coverage")  # fmt: skip
+        assert code == EXIT_OK
+        assert out.startswith("rerank:lexical-coverage:idw=0.5,depth=12[dense:")
+
+    def test_without_the_reranker_option_nothing_is_reranked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RAG_RERANKING__CANDIDATE_DEPTH", "12")
+        output = tmp_path / "results.jsonl"
+        code, out, _ = run_cli("evaluate", str(CORPUS), str(QUERIES), "--output", str(output))
+        assert code == EXIT_OK
+        assert out.startswith("dense:hashing-blake2b-256 ")
+        assert load_records(output)[0].reranking is None
+
+    def test_unknown_reranker_is_rejected_by_argparse(self) -> None:
+        with pytest.raises(SystemExit) as exit_info:
+            run_cli("evaluate", str(CORPUS), str(QUERIES), "--reranker", "cross_encoder")
+        assert exit_info.value.code == EXIT_USAGE
+
     def test_dense_is_the_default_retriever(self, tmp_path: Path) -> None:
         output = tmp_path / "results.jsonl"
         code, _, _ = run_cli("evaluate", str(CORPUS), str(QUERIES), "--output", str(output))
@@ -357,6 +489,8 @@ class TestEvaluateCommand:
             (["--bm25-k1", "1.5"], "bm25 parameters apply only"),
             (["--retriever", "bm25", "--rrf-k", "10"], "fusion parameters apply only"),
             (["--retriever", "bm25", "--bm25-b", "2"], "less than or equal to 1"),
+            (["--rerank-depth", "10"], "--rerank-depth needs --reranker"),
+            (["--reranker", "lexical_coverage", "--rerank-depth", "0"], "greater than 0"),
         ],
     )
     def test_bad_options_are_usage_errors(self, extra: list[str], message: str) -> None:

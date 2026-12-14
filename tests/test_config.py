@@ -10,6 +10,8 @@ from rag_system.config import (
     EmbeddingProvider,
     EmbeddingSettings,
     FusionSettings,
+    RerankerProvider,
+    RerankingSettings,
     RetrievalMethod,
     RetrievalSettings,
     Settings,
@@ -174,3 +176,31 @@ class TestRetrievalSettings:
     ) -> None:
         with pytest.raises(ValidationError, match=message):
             RetrievalSettings.model_validate(values)
+
+
+class TestRerankingSettings:
+    def test_defaults_to_the_lexical_baseline(self) -> None:
+        settings = Settings(_env_file=None).reranking
+        assert settings == RerankingSettings(
+            provider=RerankerProvider.LEXICAL_COVERAGE, candidate_depth=20, identifier_weight=2.0
+        )
+
+    def test_reads_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RAG_RERANKING__CANDIDATE_DEPTH", "40")
+        monkeypatch.setenv("RAG_RERANKING__IDENTIFIER_WEIGHT", "0")
+        settings = Settings(_env_file=None).reranking
+        assert (settings.candidate_depth, settings.identifier_weight) == (40, 0.0)
+
+    @pytest.mark.parametrize(
+        ("values", "message"),
+        [
+            ({"candidate_depth": 0}, "greater than 0"),
+            ({"identifier_weight": -1}, "greater than or equal to 0"),
+            ({"identifier_weight": float("inf")}, "finite"),
+            ({"provider": "cross_encoder"}, "lexical_coverage"),
+            ({"model": "some-model"}, "Extra inputs are not permitted"),
+        ],
+    )
+    def test_invalid_values_are_rejected(self, values: dict[str, object], message: str) -> None:
+        with pytest.raises(ValidationError, match=message):
+            RerankingSettings.model_validate(values)

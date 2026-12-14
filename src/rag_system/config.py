@@ -96,6 +96,34 @@ class RetrievalSettings(BaseModel):
         return self.method is not RetrievalMethod.BM25
 
 
+class RerankerProvider(StrEnum):
+    LEXICAL_COVERAGE = "lexical_coverage"
+
+
+class RerankingSettings(BaseModel):
+    """Second-stage reranking of retrieved candidates (``RAG_RERANKING__*``).
+
+    Reranking is off unless a command asks for it (``--reranker``); this group holds the
+    parameters used when it is on. The only provider is a lexical baseline, not a trained model.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: RerankerProvider = RerankerProvider.LEXICAL_COVERAGE
+    candidate_depth: int = Field(
+        default=20,
+        gt=0,
+        description="Candidates taken from the first-stage retriever and reranked (at least k).",
+    )
+    identifier_weight: float = Field(
+        default=2.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="lexical_coverage: weight of an exact identifier match; a plain query term "
+        "weighs 1.",
+    )
+
+
 def _check_http_url(value: str) -> str:
     value = value.strip().rstrip("/")
     if not value.startswith(("http://", "https://")):
@@ -208,3 +236,4 @@ class Settings(BaseSettings):
     chunking: ChunkingSettings = ChunkingSettings()
     embeddings: EmbeddingSettings = EmbeddingSettings()
     generation: GenerationSettings = GenerationSettings()
+    reranking: RerankingSettings = RerankingSettings()
