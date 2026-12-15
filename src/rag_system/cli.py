@@ -12,6 +12,7 @@
 """
 
 import argparse
+import io
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -505,12 +506,18 @@ def main(
     argv: Sequence[str] | None = None, out: TextIO | None = None, err: TextIO | None = None
 ) -> int:
     args = _parser().parse_args(argv)
+    out, err = out or sys.stdout, err or sys.stderr
+    for stream in (out, err):
+        # Answers, file names and titles can hold characters a Windows console or pipe encoding
+        # lacks; print an escape sequence instead of failing after the work is done.
+        if isinstance(stream, io.TextIOWrapper):
+            stream.reconfigure(errors="backslashreplace")
     if args.command == "ingest":
-        return _ingest(args, out or sys.stdout, err or sys.stderr)
+        return _ingest(args, out, err)
     if args.command == "evaluate":
-        return _evaluate(args, out or sys.stdout, err or sys.stderr)
+        return _evaluate(args, out, err)
     if args.command == "ask":
-        return _ask(args, out or sys.stdout, err or sys.stderr)
+        return _ask(args, out, err)
     if args.command == "serve":
-        return _serve(args, out or sys.stdout, err or sys.stderr)
+        return _serve(args, out, err)
     raise AssertionError(f"unhandled command {args.command!r}")

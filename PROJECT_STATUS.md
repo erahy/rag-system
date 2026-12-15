@@ -143,6 +143,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   extracted from `ask`; `build_passages` split out of `assemble_context`. New dependencies:
   fastapi, uvicorn (runtime), httpx2 (dev, needed by Starlette's test client). 45 new tests,
   ADR 0009.
+- 2026-12-15: fixed `ask` ending in a `UnicodeEncodeError` (after the model had answered) when the
+  answer holds characters the console or pipe encoding lacks; they are now printed escaped.
 
 ## Remaining tasks
 
@@ -216,7 +218,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Test status
 
-2026-12-15: `pytest` 608 passed, including one that starts `python -m rag_system serve` and calls it
+2026-12-15: `pytest` 609 passed, including one that starts `python -m rag_system serve` and calls it
 over HTTP; `ruff check`, `ruff format --check`, `mypy src` (strict, 59 source files) clean. No live
 model run (no model server or key on this PC).
 

@@ -182,3 +182,13 @@ def test_missing_corpus_is_a_usage_error(monkeypatch: pytest.MonkeyPatch, tmp_pa
     code, _, err = run("ask", str(tmp_path / "missing"), QUESTION)
     assert code == EXIT_USAGE
     assert "is not a directory" in err
+
+
+def test_answer_survives_a_stream_that_cannot_encode_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_model(monkeypatch, ScriptedChatModel(["Wait \u2265 5 s [1]."]))
+    raw = io.BytesIO()
+    out = io.TextIOWrapper(raw, encoding="cp1252")
+    code = main(["ask", str(CORPUS), QUESTION], out=out, err=io.StringIO())
+    out.flush()
+    assert code == EXIT_OK
+    assert raw.getvalue().startswith(b"Wait \\u2265 5 s [1].")
