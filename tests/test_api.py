@@ -1,0 +1,368 @@
+"""The HTTP API over the Driftwood corpus. Answers come from a scripted, non-LLM model."""
+
+import json
+import logging
+from collections.abc import Iterator, Sequence
+from dataclasses import replace
+from pathlib import Path
+
+import httpx
+import pytest
+from fastapi.testclient import TestClient
+from pydantic import SecretStr
+
+from rag_system.api import create_app
+from rag_system.config import (
+    ChunkingSettings,
+    ChunkingStrategy,
+    GenerationSettings,
+    RetrievalMethod,
+    RetrievalSettings,
+)
+from rag_system.corpus_index import CorpusIndex, build_corpus_index
+from rag_system.embeddings.errors import (
+    EmbeddingError,
+    EmbeddingProviderError,
+    EmbeddingResponseError,
+)
+from rag_system.generation import (
+    INSUFFICIENT_CONTEXT_ANSWER,
+    ChatMessage,
+    ChatModel,
+    OpenAICompatibleChatModel,
+    ScriptedChatModel,
+)
+from rag_system.observability import request_id_var
+from rag_system.storage.base import MetadataFilter, SearchHit
+
+CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
+QUESTION = "What happens to a job when its worker process dies mid-task?"
+REQUEST_LOGGER = "rag_system.api.requests"
+
+
+@pytest.fixture(scope="module")
+def index() -> CorpusIndex:
+    return build_corpus_index(
+        CORPUS,
+        chunking=ChunkingSettings(
+            strategy=ChunkingStrategy.MARKDOWN, chunk_size=300, chunk_overlap=50
+        ),
+        retrieval=RetrievalSettings(method=RetrievalMethod.BM25),
+    )
+
+
+@pytest.fixture
+def client(index: CorpusIndex) -> Iterator[TestClient]:
+    with TestClient(create_app(index)) as test_client:
+        yield test_client
+
+
+def ask_client(
+    index: CorpusIndex, model: ChatModel, generation: GenerationSettings | None = None
+) -> TestClient:
+    return TestClient(create_app(index, chat_model=model, generation=generation))
+
+
+def http_model(handler: httpx.MockTransport) -> OpenAICompatibleChatModel:
+    return OpenAICompatibleChatModel(
+        model="m",
+        base_url="http://internal-llm.test/v1",
+        api_key=SecretStr("test-key"),
+        max_retries=0,
+        transport=handler,
+    )
+
+
+def request_fields(caplog: pytest.LogCaptureFixture) -> dict[str, object]:
+    (record,) = [r for r in caplog.records if r.name == REQUEST_LOGGER and r.msg == "request"]
+    fields: dict[str, object] = record.__dict__["fields"]
+    return fields
+
+
+def test_health_describes_the_index(client: TestClient, index: CorpusIndex) -> None:
+    response = client.get("/health")
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "documents": 7,
+        "chunks": index.chunk_count,
+        "skipped_files": 0,
+        "retriever": "bm25:k1=1.2,b=0.75",
+        "chat_model": None,
+    }
+
+
+def test_search_returns_ranked_spans_of_the_documents(
+    client: TestClient, index: CorpusIndex
+) -> None:
+    response = client.post("/search", json={"query": QUESTION, "top_k": 3})
+    assert response.status_code == 200
+    hits = response.json()["hits"]
+    expected = index.retriever.retrieve(QUESTION, 3)
+    assert [hit["chunk_id"] for hit in hits] == [hit.chunk.id for hit in expected]
+    assert [hit["rank"] for hit in hits] == [1, 2, 3]
+    for hit in hits:
+        text = index.documents[hit["document_id"]].text
+        assert text[hit["start"] : hit["end"]] == hit["text"]
+        assert (CORPUS / hit["source"]).is_file()
+
+
+def test_responses_do_not_reveal_the_corpus_location(index: CorpusIndex) -> None:
+    client = ask_client(index, ScriptedChatModel(["Ready again [1]."]))
+    for path, body in (("/search", {"query": QUESTION}), ("/ask", {"question": QUESTION})):
+        response = client.post(path, json=body)
+        assert response.status_code == 200
+        assert CORPUS.as_posix() not in response.text
+
+
+def test_search_filters_by_document_and_metadata(client: TestClient) -> None:
+    everything = client.post("/search", json={"query": QUESTION, "top_k": 50}).json()["hits"]
+    last = everything[-1]
+
+    by_document = client.post(
+        "/search",
+        json={"query": QUESTION, "top_k": 50, "filters": {"document_id": last["document_id"]}},
+    ).json()["hits"]
+    assert by_document
+    assert {hit["document_id"] for hit in by_document} == {last["document_id"]}
+
+    headed = next(hit for hit in everything if "heading_path" in hit["metadata"])
+    heading = headed["metadata"]["heading_path"]
+    by_heading = client.post(
+        "/search", json={"query": QUESTION, "top_k": 50, "filters": {"heading_path": heading}}
+    ).json()["hits"]
+    assert by_heading
+    assert {hit["metadata"]["heading_path"] for hit in by_heading} == {heading}
+
+
+def test_search_without_matches_is_an_empty_list(client: TestClient) -> None:
+    response = client.post("/search", json={"query": "zzzzqqqq"})
+    assert response.status_code == 200
+    assert response.json()["hits"] == []
+
+
+@pytest.mark.parametrize(
+    ("path", "body", "field"),
+    [
+        ("/search", {}, "query"),
+        ("/search", {"query": "   "}, "query"),
+        ("/search", {"query": "x" * 2001}, "query"),
+        ("/search", {"query": "x", "top_k": 0}, "top_k"),
+        ("/search", {"query": "x", "top_k": 51}, "top_k"),
+        ("/search", {"query": "x", "topk": 3}, "topk"),
+        ("/search", {"query": "x", "filters": {"a": [1]}}, "filters.a"),
+        ("/ask", {"question": ""}, "question"),
+        ("/ask", {"question": "x", "top_k": 0}, "top_k"),
+    ],
+)
+def test_invalid_bodies_name_the_field(
+    client: TestClient, path: str, body: dict[str, object], field: str
+) -> None:
+    response = client.post(path, json=body)
+    assert response.status_code == 422
+    error = response.json()["error"]
+    assert error["type"] == "invalid_request"
+    assert any(name.startswith(field) for name in error["fields"])
+    assert field in error["message"]
+
+
+def test_malformed_json_is_an_invalid_request(client: TestClient) -> None:
+    response = client.post(
+        "/search", content=b"{not json", headers={"Content-Type": "application/json"}
+    )
+    assert response.status_code == 422
+    assert response.json()["error"]["type"] == "invalid_request"
+
+
+def test_unknown_path_and_wrong_method_use_the_error_envelope(client: TestClient) -> None:
+    missing = client.get("/nope")
+    assert missing.status_code == 404
+    assert missing.json()["error"]["type"] == "http_error"
+    wrong_method = client.get("/search")
+    assert wrong_method.status_code == 405
+    assert wrong_method.headers["Allow"] == "POST"
+
+
+def test_ask_returns_the_answer_with_resolved_citations(index: CorpusIndex) -> None:
+    model = ScriptedChatModel(["The job becomes ready again [3]. See [9]."])
+    response = ask_client(index, model).post("/ask", json={"question": QUESTION, "top_k": 4})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["answer"] == "The job becomes ready again [3]. See [9]."
+    assert body["model"] == "scripted-test-double"
+    assert (body["declined"], body["uncited"], body["invalid_markers"]) == (False, False, [9])
+    assert [passage["rank"] for passage in body["passages"]] == [1, 2, 3, 4]
+    (citation,) = body["citations"]
+    cited = body["passages"][2]
+    assert citation == {
+        "number": 3,
+        **{key: cited[key] for key in ("chunk_id", "document_id", "source", "start", "end")},
+    }
+
+
+def test_ask_uses_configured_top_k_and_context_budget(index: CorpusIndex) -> None:
+    settings = GenerationSettings(top_k=3, context_char_budget=400)
+    model = ScriptedChatModel(["Ready again [1]."])
+    body = ask_client(index, model, settings).post("/ask", json={"question": QUESTION}).json()
+    assert len(body["passages"]) + body["dropped_passages"] == 3
+    assert body["dropped_passages"] > 0
+
+
+def test_ask_applies_filters_before_generation(index: CorpusIndex) -> None:
+    model = ScriptedChatModel(["unused"])
+    response = ask_client(index, model).post(
+        "/ask", json={"question": QUESTION, "filters": {"document_id": "no-such-document"}}
+    )
+    body = response.json()
+    assert (body["model_called"], body["declined"]) == (False, True)
+    assert body["answer"] == INSUFFICIENT_CONTEXT_ANSWER
+    assert model.calls == []
+
+
+def test_ask_without_a_chat_model_is_503(client: TestClient) -> None:
+    response = client.post("/ask", json={"question": QUESTION})
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "chat_model_not_configured"
+
+
+def _refuse(request: httpx.Request) -> httpx.Response:
+    raise httpx.ConnectError("connection refused", request=request)
+
+
+@pytest.mark.parametrize(
+    ("transport", "status", "error_type"),
+    [
+        (httpx.MockTransport(_refuse), 503, "chat_model_unavailable"),
+        (
+            httpx.MockTransport(lambda _: httpx.Response(401, json={"error": "upstream detail"})),
+            502,
+            "chat_model_error",
+        ),
+        (
+            httpx.MockTransport(lambda _: httpx.Response(200, json={"upstream": "detail"})),
+            502,
+            "chat_model_error",
+        ),
+    ],
+)
+def test_chat_model_failures_are_logged_but_not_exposed(
+    index: CorpusIndex,
+    caplog: pytest.LogCaptureFixture,
+    transport: httpx.MockTransport,
+    status: int,
+    error_type: str,
+) -> None:
+    with http_model(transport) as model:
+        response = ask_client(index, model).post("/ask", json={"question": QUESTION})
+    assert response.status_code == status
+    assert response.json()["error"]["type"] == error_type
+    assert "internal-llm" not in response.text
+    assert "upstream" not in response.text
+    assert "answer generation failed" in caplog.text
+
+
+class _FailingRetriever:
+    name = "failing"
+
+    def __init__(self, error: Exception) -> None:
+        self._error = error
+
+    def retrieve(self, query: str, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
+        raise self._error
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "error_type"),
+    [
+        (EmbeddingProviderError("http://secret-host refused"), 503, "embedding_unavailable"),
+        (EmbeddingProviderError("secret-host 500", status_code=500), 502, "embedding_error"),
+        (EmbeddingResponseError("secret-host"), 502, "embedding_error"),
+    ],
+)
+def test_query_embedding_failures(
+    index: CorpusIndex, error: EmbeddingError, status: int, error_type: str
+) -> None:
+    broken = replace(index, retriever=_FailingRetriever(error))
+    response = TestClient(create_app(broken)).post("/search", json={"query": "x"})
+    assert response.status_code == status
+    assert response.json()["error"]["type"] == error_type
+    assert "secret-host" not in response.text
+
+
+def test_unexpected_errors_are_a_generic_500_with_the_request_id(
+    index: CorpusIndex, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    broken = replace(index, retriever=_FailingRetriever(RuntimeError("secret detail")))
+    response = TestClient(create_app(broken)).post(
+        "/search", json={"query": "x"}, headers={"X-Request-ID": "req-7"}
+    )
+    assert response.status_code == 500
+    assert response.headers["X-Request-ID"] == "req-7"
+    assert response.json()["error"] == {
+        "type": "internal_error",
+        "message": "Unexpected server error.",
+        "request_id": "req-7",
+        "fields": [],
+    }
+    assert "RuntimeError: secret detail" in caplog.text
+    assert request_fields(caplog)["status"] == 500
+
+
+def test_request_log_line_has_counts_but_not_the_question(
+    index: CorpusIndex, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO)
+    model = ScriptedChatModel(["Ready again [1] [8]."])
+    ask_client(index, model).post("/ask?token=abc", json={"question": QUESTION, "top_k": 2})
+
+    fields = request_fields(caplog)
+    duration = fields.pop("duration_ms")
+    assert isinstance(duration, float)
+    assert duration >= 0
+    assert fields == {
+        "method": "POST",
+        "path": "/ask",
+        "status": 200,
+        "top_k": 2,
+        "model": "scripted-test-double",
+        "passages": 2,
+        "dropped_passages": 0,
+        "citations": 1,
+        "invalid_markers": 1,
+        "declined": False,
+        "uncited": False,
+    }
+    assert QUESTION not in json.dumps(fields)
+
+
+@pytest.mark.parametrize("given", ["bad id", "x" * 65, "a\tb", ""])
+def test_unusable_request_ids_are_replaced(client: TestClient, given: str) -> None:
+    response = client.get("/health", headers={"X-Request-ID": given})
+    assert response.headers["X-Request-ID"] != given
+    assert len(response.headers["X-Request-ID"]) == 32
+
+
+def test_request_id_reaches_code_running_in_worker_threads(index: CorpusIndex) -> None:
+    seen: list[str | None] = []
+
+    class RecordingModel:
+        model_name = "recording"
+
+        def complete(self, messages: Sequence[ChatMessage]) -> str:
+            seen.append(request_id_var.get())
+            return "Ready again [1]."
+
+    client = ask_client(index, RecordingModel())
+    for request_id in ("first", "second"):
+        client.post("/ask", json={"question": QUESTION}, headers={"X-Request-ID": request_id})
+    assert seen == ["first", "second"]
+    assert request_id_var.get() is None
+
+
+def test_openapi_documents_the_error_body(client: TestClient) -> None:
+    paths = client.get("/openapi.json").json()["paths"]
+    for status in ("422", "502", "503"):
+        schema = paths["/ask"]["post"]["responses"][status]["content"]["application/json"]["schema"]
+        assert schema == {"$ref": "#/components/schemas/ErrorResponse"}

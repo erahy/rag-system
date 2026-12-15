@@ -98,13 +98,20 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` with
   `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
-  (BM25 by default, same retriever and reranker options).
+  (BM25 by default, same retriever and reranker options); `python -m rag_system serve <corpus>`
+  serves the same pipeline over HTTP.
+- **HTTP API** (`rag_system.api`): a FastAPI app with `GET /health`, `POST /search` and
+  `POST /ask` over an index built once at startup, with one error format and no internal details
+  in error responses. See [Serving over HTTP](#serving-over-http) and
+  `docs/adr/0009-http-api-and-structured-logging.md`.
+- **Structured logging** (`rag_system.observability`): JSON lines with a request id that follows
+  each request through retrieval and the model clients. Used by `serve`.
 
 ## Planned (not implemented yet)
 
 pgvector storage (Docker), document-level metadata filters, a model-backed reranker (measured
 against the recorded lexical baseline), answer evaluation (groundedness, relevance), streaming and token-aware
-context budgets for generation, a FastAPI API, observability and Docker packaging.
+context budgets for generation, ingestion over HTTP and Docker packaging.
 
 ## Setup
 
@@ -135,7 +142,7 @@ Copy `.env.example` to `.env` to change the defaults.
 | `RAG_EMBEDDINGS__TIMEOUT` | `30` | Request timeout in seconds |
 | `RAG_EMBEDDINGS__MAX_RETRIES` | `3` | Retries on 429, 5xx and network errors (0 to 10) |
 | `RAG_GENERATION__PROVIDER` | `openai_compatible` | Chat model provider |
-| `RAG_GENERATION__MODEL` | unset | Chat model name; required by `ask` |
+| `RAG_GENERATION__MODEL` | unset | Chat model name; required by `ask` and by the `/ask` endpoint |
 | `RAG_GENERATION__BASE_URL` | `http://localhost:11434/v1` | API base URL (`/chat/completions` is appended); default is local Ollama |
 | `RAG_GENERATION__API_KEY` | unset | Bearer token; leave unset for local servers |
 | `RAG_GENERATION__TIMEOUT` | `60` | Request timeout in seconds |
@@ -220,6 +227,44 @@ for citation in answer.citations:
     print(citation.number, citation.label, citation.start, citation.end)  # 1 overview.md 0 979
 print(answer.invalid_markers, answer.uncited)  # [7] False: only 5 passages were sent
 ```
+
+## Serving over HTTP
+
+```powershell
+.venv\Scripts\python -m rag_system serve benchmarks\driftwood\v2\corpus --strategy markdown --chunk-size 300 --chunk-overlap 50 --port 8000
+```
+
+`serve` indexes the corpus once (restart it to pick up changed files) and takes the same chunking,
+retriever and reranker options as `ask`. It has no authentication and listens on 127.0.0.1 unless
+`--host` says otherwise. Without `RAG_GENERATION__MODEL` it is search-only: `/ask` answers 503.
+Interactive API documentation is at `/docs`.
+
+| Endpoint | Body | Returns |
+| --- | --- | --- |
+| `GET /health` | | Document and chunk counts, skipped files, retriever, configured chat model |
+| `POST /search` | `query`, `top_k` (1 to 50, default 5), `filters` | Ranked chunks with source, offsets, text and score |
+| `POST /ask` | `question`, `top_k` (default `RAG_GENERATION__TOP_K`), `filters` | Answer, resolved citations, invalid markers and the passages shown to the model |
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/search -Method Post -ContentType application/json -Body '{"query": "What does E2017 mean?", "top_k": 3}'
+```
+
+`filters` are exact matches on chunk metadata (for example `heading_path` with the markdown
+chunker) or on `document_id`. Every error has the same shape:
+
+```json
+{"error": {"type": "chat_model_unavailable", "message": "The chat model server could not be reached.", "request_id": "e2e-1", "fields": []}}
+```
+
+| Status | `type` |
+| --- | --- |
+| 422 | `invalid_request` (`fields` names the invalid fields) |
+| 502 | `chat_model_error`, `embedding_error`: the provider answered, but not usably |
+| 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable` |
+| 500 | `internal_error`; the traceback is in the log under the same request id |
+
+Each request is logged to stderr as one JSON line with its `X-Request-ID` (the caller's, or a new
+one), status, duration and counts. Questions and answers are not logged.
 
 ## Evaluating retrieval
 
@@ -375,6 +420,9 @@ src/rag_system/
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
   generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
                    context assembly, prompt, citation parsing, generate_answer
+  corpus_index.py  a corpus folder ingested, chunked and indexed in one step
+  api/             FastAPI app, request/response schemas, error mapping, request middleware
+  observability.py JSON log formatter and request id
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
 benchmarks/        committed evaluation corpora, datasets and recorded results
@@ -387,5 +435,6 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0004-experiment-records.md` for experiment records and the benchmark,
 `docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion,
 `docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version,
-`docs/adr/0007-generation-and-citations.md` for generation and citations, and
-`docs/adr/0008-reranking.md` for reranking.
+`docs/adr/0007-generation-and-citations.md` for generation and citations,
+`docs/adr/0008-reranking.md` for reranking and
+`docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging.

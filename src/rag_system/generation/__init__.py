@@ -2,7 +2,12 @@
 
 from rag_system.generation.base import ChatMessage, ChatModel
 from rag_system.generation.citations import Citation, ParsedCitations, find_markers, parse_citations
-from rag_system.generation.context import AssembledContext, ContextPassage, assemble_context
+from rag_system.generation.context import (
+    AssembledContext,
+    ContextPassage,
+    assemble_context,
+    build_passages,
+)
 from rag_system.generation.errors import (
     ChatProviderError,
     ChatResponseError,
@@ -39,6 +44,7 @@ __all__ = [
     "assemble_context",
     "build_chat_model",
     "build_messages",
+    "build_passages",
     "find_markers",
     "generate_answer",
     "is_insufficient_context_answer",

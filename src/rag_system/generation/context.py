@@ -60,6 +60,39 @@ def source_label(source: str, root: Path | None) -> str:
         return source
 
 
+def build_passages(
+    hits: Sequence[SearchHit],
+    documents: Mapping[str, Document],
+    *,
+    source_root: Path | None = None,
+) -> list[ContextPassage]:
+    """Number ``hits`` in rank order and join each with its document's source and title.
+
+    Raises:
+        ValueError: a hit's document is not in ``documents``.
+    """
+    passages: list[ContextPassage] = []
+    for rank, hit in enumerate(hits, start=1):
+        document = documents.get(hit.chunk.document_id)
+        if document is None:
+            raise ValueError(
+                f"chunk {hit.chunk.id} belongs to document {hit.chunk.document_id}, "
+                "which is not in the documents mapping"
+            )
+        title = document.metadata.get("title")
+        passages.append(
+            ContextPassage(
+                rank=rank,
+                chunk=hit.chunk,
+                score=hit.score,
+                source=document.source,
+                label=source_label(document.source, source_root),
+                title=title if isinstance(title, str) and title.strip() else None,
+            )
+        )
+    return passages
+
+
 def assemble_context(
     hits: Sequence[SearchHit],
     documents: Mapping[str, Document],
@@ -80,25 +113,7 @@ def assemble_context(
     """
     if char_budget <= 0:
         raise ValueError(f"char_budget must be positive, got {char_budget}")
-    passages: list[ContextPassage] = []
-    for rank, hit in enumerate(hits, start=1):
-        document = documents.get(hit.chunk.document_id)
-        if document is None:
-            raise ValueError(
-                f"chunk {hit.chunk.id} belongs to document {hit.chunk.document_id}, "
-                "which is not in the documents mapping"
-            )
-        title = document.metadata.get("title")
-        passages.append(
-            ContextPassage(
-                rank=rank,
-                chunk=hit.chunk,
-                score=hit.score,
-                source=document.source,
-                label=source_label(document.source, source_root),
-                title=title if isinstance(title, str) and title.strip() else None,
-            )
-        )
+    passages = build_passages(hits, documents, source_root=source_root)
 
     used: list[ContextPassage] = []
     blocks: list[str] = []

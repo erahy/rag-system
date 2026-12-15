@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-14 (session 8)
+Last updated: 2026-12-15 (session 9)
 
 ## Objective
 
@@ -46,11 +46,18 @@ src/rag_system/
                    insufficient-context reply, parse_citations ([n] -> chunk id + exact offsets,
                    invalid markers reported), generate_answer -> Answer, build_chat_model
   _http.py         retry helpers shared by the embedding and chat clients
+  corpus_index.py  build_corpus_index -> CorpusIndex (documents, retriever, skipped files), shared by
+                   `ask` and `serve`
+  api/             create_app(index, chat_model, generation): GET /health, POST /search, POST /ask;
+                   schemas, errors.py (all exception -> HTTP mapping), middleware.py (request id,
+                   one log line per request, last-resort 500)
+  observability.py JsonFormatter, configure_json_logging, request_id_var (context variable)
   cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars]
+                   | serve <corpus> [--host --port + chunking / retriever / reranker options]
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
-Planned modules (not built): pgvector store, api.
+Planned modules (not built): pgvector store.
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
 `doc.text[chunk.start:chunk.end] == chunk.text`; citations will be built on these offsets.
@@ -70,9 +77,9 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); no answer metrics) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
-| 12 | API and observability | Not started |
-| 13 | Integration testing | Not started |
-| 14 | Documentation and deployment | Partial (README with v1 and v2 benchmark tables and an `ask` section, ADRs 0001-0008; no Docker) |
+| 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
+| 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0009; no Docker) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
 (Week 3) and experimentation (Week 4) are ahead of plan. As of 2026-12-11 the end-to-end path
@@ -130,6 +137,13 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   on Driftwood v2 through the CLI with default settings (depth 20, identifier weight 2, nothing
   tuned afterwards), earlier rows byte-identical, replay test extended, 54 new tests, ADR 0008.
 
+- 2026-12-15: HTTP API (`api/`, see architecture) and `serve` command; one error envelope with
+  provider details kept out of responses (503 unreachable, 502 unusable answer); search-only mode
+  without a chat model; JSON logging with request ids that reach worker threads; `corpus_index.py`
+  extracted from `ask`; `build_passages` split out of `assemble_context`. New dependencies:
+  fastapi, uvicorn (runtime), httpx2 (dev, needed by Starlette's test client). 45 new tests,
+  ADR 0009.
+
 ## Remaining tasks
 
 - A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
@@ -137,9 +151,14 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - Answer groundedness and relevance metrics (retrieval set is now 64 queries on v2).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Answer groundedness / citation-correctness metrics over the benchmark.
-- FastAPI API, structured logging, retries, Docker.
+- Ingestion over HTTP (with the persistent store), Docker.
 
 ## Known bugs and limitations
+
+- HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); the
+  index is in memory and rebuilt on every start; each `/ask` holds a worker thread for as long as
+  the chat model takes; `/health` does not check the chat server; `/ask` has never had a live model
+  behind it. JSON logs are used by `serve` only, the other commands keep plain text.
 
 - The only reranker is a lexical baseline and it is not a general improvement. Driftwood v2,
   BM25 markdown 300/50: MRR 0.630 -> 0.660 and R@1 0.477 -> 0.531, but R@5 0.750 -> 0.727;
@@ -197,6 +216,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Test status
 
+2026-12-15: `pytest` 608 passed, including one that starts `python -m rag_system serve` and calls it
+over HTTP; `ruff check`, `ruff format --check`, `mypy src` (strict, 59 source files) clean. No live
+model run (no model server or key on this PC).
+
 2026-12-14: `pytest` 563 passed; `ruff check`, `ruff format --check`, `mypy src` (strict,
 52 source files) clean. `evaluate --reranker lexical_coverage` run for the four new v2 rows; all 18
 recorded rows replay exactly. No live model run (no model server or key on this PC).
@@ -252,28 +275,30 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   a reranked row is compared with the row that has equal `retrieval` and `chunking`; the identifier
   rule was fixed before the runs and is not the benchmark's own `id-` pattern.
 
+- ADR 0009: the app factory takes a finished index and `serve` builds it, so startup problems are
+  exit codes; no `/ingest` until there is a persistent store; unreachable provider = 503, bad
+  provider answer = 502, details only in the log; questions and answers are never logged.
+
 - ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
   v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
 
 ## Recommended next tasks
 
-1. FastAPI service (`/health`, `/ingest`, `/search`, `/ask`) over the existing pipeline with typed
-   request / response models and structured request logging (roadmap step 12).
-2. A model-backed reranker behind the `Reranker` protocol (an OpenAI-compatible / Jina-style HTTP
-   rerank endpoint, mocked-transport tests), measured against the lexical baseline once a server
-   exists.
-3. A live `ask` run against Ollama once a model server exists here (user action), then
-   answer-quality evaluation (citation correctness, groundedness) over the Driftwood queries.
-4. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
-   PostgreSQL 16).
+1. Answer-quality evaluation over the Driftwood queries: citation correctness against the judged
+   evidence passages first (deterministic), then groundedness and relevance.
+2. A model-backed reranker behind the `Reranker` protocol (a Jina / Cohere-style HTTP rerank
+   endpoint, mocked-transport tests), measured against the lexical baseline once a server exists.
+3. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
+4. A live `ask` run against Ollama once a model server exists here (user action).
+5. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
+   PostgreSQL 16), then ingestion over HTTP.
 
 ## Exact next step
 
-Add `src/rag_system/api/` with a FastAPI app factory `create_app(settings)`: an index built at
-startup from a configured corpus folder (ingest -> chunk -> BM25 by default, the retriever and
-optional reranker from settings), `GET /health`, `POST /search` (query, top_k, filters -> hits with
-source, offsets and scores) and `POST /ask` (-> answer, citations; 503 with a clear body when the
-chat model is unreachable). Typed errors map to HTTP statuses in one place; every request gets a
-request id and one structured JSON log line. Test with FastAPI's TestClient and `ScriptedChatModel`
-injected through the factory; add `fastapi` and `uvicorn` as dependencies and a
-`python -m rag_system serve` command.
+Add `src/rag_system/evaluation/answers.py`: `evaluate_answers(dataset, index, chat_model,
+generation)` asks every dataset query and scores each `Answer` without a judge model: citation
+precision (cited passages that contain a judged evidence passage / cited passages), evidence
+coverage (judged passages cited / judged passages), share of invalid markers, uncited answers and
+declined answers, split by whether the evidence was in the context at all (a retrieval miss is not
+a generation failure). Report per query and means, add `evaluate-answers` to the CLI, and test it
+with `ScriptedChatModel`. Do not commit a results row until a real model has produced it.

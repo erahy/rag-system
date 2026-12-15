@@ -7,6 +7,8 @@
 - ``python -m rag_system ask <corpus> "<question>"``: retrieve (and optionally rerank) passages
   from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
   numbered citations.
+- ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
+  and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
 """
 
 import argparse
@@ -15,8 +17,10 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import TextIO
 
+import uvicorn
 from pydantic import ValidationError
 
+from rag_system.api import create_app
 from rag_system.chunking import build_chunker
 from rag_system.config import (
     ChunkingSettings,
@@ -28,7 +32,8 @@ from rag_system.config import (
     RetrievalSettings,
     Settings,
 )
-from rag_system.embeddings import build_embedder
+from rag_system.corpus_index import CorpusIndex, EmptyCorpusError, build_corpus_index
+from rag_system.embeddings import Embedder, build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
     DatasetError,
@@ -38,7 +43,6 @@ from rag_system.evaluation import (
     load_dataset,
     run_experiment,
 )
-from rag_system.evaluation.experiment import build_retriever
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES
 from rag_system.generation import (
     Answer,
@@ -47,7 +51,8 @@ from rag_system.generation import (
     build_chat_model,
     generate_answer,
 )
-from rag_system.ingestion import ingest_directory, ingest_path
+from rag_system.ingestion import ingest_path
+from rag_system.observability import configure_json_logging
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
@@ -116,6 +121,22 @@ def _parser() -> argparse.ArgumentParser:
         type=int,
         help="Context budget in characters (default from RAG_GENERATION__CONTEXT_CHAR_BUDGET).",
     )
+
+    serve = commands.add_parser(
+        "serve",
+        help="Index a corpus and serve /health, /search and /ask over HTTP.",
+        description=(
+            "Indexes every file in CORPUS once, then serves it until interrupted; restart to "
+            "pick up changed files. There is no authentication, so it listens on 127.0.0.1 "
+            "unless --host says otherwise. Without RAG_GENERATION__MODEL the service is "
+            "search-only and /ask answers 503. Logs are JSON lines on stderr."
+        ),
+    )
+    serve.add_argument("corpus", type=Path, help="Directory of documents to serve.")
+    _add_chunking_options(serve)
+    _add_retrieval_options(serve, default=RetrievalMethod.BM25)
+    serve.add_argument("--host", default="127.0.0.1", help="Address (default: %(default)s).")
+    serve.add_argument("--port", type=int, default=8000, help="Port (default: %(default)s).")
     return parser
 
 
@@ -270,9 +291,7 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"error: embedding failed: {exc}", file=err)
         return EXIT_FAILURES
     finally:
-        close = getattr(embedder, "close", None)
-        if callable(close):
-            close()
+        _close(embedder)
 
     _print_record(record, out)
     if args.output is not None:
@@ -335,20 +354,14 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
 
     embedder = build_embedder(embedding_settings) if retrieval.uses_embeddings else None
     try:
-        ingested = ingest_directory(corpus)
-        for failure in ingested.failures:
-            print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
-        if not ingested.documents:
-            print(f"error: {corpus} contains no loadable documents", file=err)
+        index = _load_index(corpus, chunking, retrieval, embedder, reranking, err)
+        if index is None:
             return EXIT_USAGE
-        chunker = build_chunker(chunking)
-        chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
-        retriever = build_retriever(retrieval, embedder, chunks, reranking)
         answer = generate_answer(
             args.question,
-            retriever,
+            index.retriever,
             chat_model,
-            {document.id: document for document in ingested.documents},
+            index.documents,
             generation,
             source_root=corpus,
         )
@@ -369,12 +382,92 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"error: embedding failed: {exc}", file=err)
         return EXIT_FAILURES
     finally:
-        for client in (chat_model, embedder):
-            close = getattr(client, "close", None)
-            if callable(close):
-                close()
+        _close(chat_model, embedder)
 
     _print_answer(answer, out)
+    return EXIT_OK
+
+
+def _load_index(
+    corpus: Path,
+    chunking: ChunkingSettings,
+    retrieval: RetrievalSettings,
+    embedder: Embedder | None,
+    reranking: RerankingSettings | None,
+    err: TextIO,
+) -> CorpusIndex | None:
+    """Index ``corpus``, reporting skipped files; ``None`` (already reported) if none loaded."""
+    index: CorpusIndex | None
+    try:
+        index = build_corpus_index(
+            corpus,
+            chunking=chunking,
+            retrieval=retrieval,
+            embedder=embedder,
+            reranking=reranking,
+        )
+        failures = index.failures
+    except EmptyCorpusError as exc:
+        index, failures = None, exc.failures
+    for failure in failures:
+        print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
+    if index is None:
+        print(f"error: {corpus} contains no loadable documents", file=err)
+    return index
+
+
+def _close(*clients: object) -> None:
+    """Close the clients that hold a connection pool (the protocols do not require one)."""
+    for client in clients:
+        close = getattr(client, "close", None)
+        if callable(close):
+            close()
+
+
+def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    if args.rerank_depth is not None and args.reranker is None:
+        print("error: --rerank-depth needs --reranker", file=err)
+        return EXIT_USAGE
+    if not 0 < args.port < 65536:
+        print("error: --port must be between 1 and 65535", file=err)
+        return EXIT_USAGE
+    try:
+        chunking = _chunking_settings(args)
+        retrieval = _retrieval_settings(args)
+        reranking = _reranking_settings(args)
+        settings = Settings()
+    except ValidationError as exc:
+        print(f"error: invalid settings:\n{exc}", file=err)
+        return EXIT_USAGE
+    corpus: Path = args.corpus
+    if not corpus.is_dir():
+        print(f"error: {corpus} is not a directory", file=err)
+        return EXIT_USAGE
+
+    generation = settings.generation
+    embedder = build_embedder(settings.embeddings) if retrieval.uses_embeddings else None
+    chat_model = build_chat_model(generation) if generation.model is not None else None
+    try:
+        index = _load_index(corpus, chunking, retrieval, embedder, reranking, err)
+        if index is None:
+            return EXIT_USAGE
+        if chat_model is None:
+            print("warning: RAG_GENERATION__MODEL is not set; /ask will answer 503", file=err)
+        print(
+            f"indexed {corpus}: {len(index.documents)} documents, {index.chunk_count} chunks, "
+            f"{index.retriever.name}; serving on http://{args.host}:{args.port}",
+            file=out,
+            flush=True,
+        )
+        configure_json_logging(err)
+        app = create_app(index, chat_model=chat_model, generation=generation)
+        # The app logs every request itself; uvicorn's own messages use the JSON handler too.
+        uvicorn.run(app, host=args.host, port=args.port, log_config=None, access_log=False)
+    except EmbeddingError as exc:
+        print(f"error: embedding failed: {exc}", file=err)
+        return EXIT_FAILURES
+    finally:
+        _close(chat_model, embedder)
     return EXIT_OK
 
 
@@ -418,4 +511,6 @@ def main(
         return _evaluate(args, out or sys.stdout, err or sys.stderr)
     if args.command == "ask":
         return _ask(args, out or sys.stdout, err or sys.stderr)
+    if args.command == "serve":
+        return _serve(args, out or sys.stdout, err or sys.stderr)
     raise AssertionError(f"unhandled command {args.command!r}")
