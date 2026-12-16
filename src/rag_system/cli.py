@@ -7,6 +7,8 @@
 - ``python -m rag_system ask <corpus> "<question>"``: retrieve (and optionally rerank) passages
   from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
   numbered citations.
+- ``python -m rag_system evaluate-answers <corpus> <dataset>``: ask the chat model every query of
+  a judged dataset and score the citations against the judged evidence.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
   and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
 """
@@ -15,6 +17,7 @@ import argparse
 import io
 import sys
 from collections.abc import Sequence
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TextIO
 
@@ -37,16 +40,19 @@ from rag_system.corpus_index import CorpusIndex, EmptyCorpusError, build_corpus_
 from rag_system.embeddings import Embedder, build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
+    AnswerReport,
     DatasetError,
     ExperimentError,
     ExperimentRecord,
     append_record,
+    evaluate_answers,
     load_dataset,
     run_experiment,
 )
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES
 from rag_system.generation import (
     Answer,
+    ChatModel,
     ChatProviderError,
     GenerationError,
     build_chat_model,
@@ -59,7 +65,7 @@ EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_USAGE = 2
 EXIT_NO_MODEL = 2
-"""``ask``: no chat model is configured, or its server could not be reached."""
+"""``ask``, ``evaluate-answers``: no chat model configured, or its server is unreachable."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -114,13 +120,26 @@ def _parser() -> argparse.ArgumentParser:
     ask.add_argument("question", help="The question to answer.")
     _add_chunking_options(ask)
     _add_retrieval_options(ask, default=RetrievalMethod.BM25)
-    ask.add_argument(
-        "--top-k", type=int, help="Passages to retrieve (default from RAG_GENERATION__TOP_K)."
+    _add_generation_options(ask)
+
+    answers = commands.add_parser(
+        "evaluate-answers",
+        help="Ask the chat model every query of a JSONL dataset and score its citations.",
+        description=(
+            "Answers every DATASET query from CORPUS like ask does, then compares the cited "
+            "passages with the query's judged evidence. No judge model is involved: the scores "
+            "say whether an answer cites the right passages, not whether its wording is right. "
+            "Exits with code 1 if any query failed and 2 if no chat model is configured or its "
+            "server cannot be reached."
+        ),
     )
-    ask.add_argument(
-        "--context-chars",
-        type=int,
-        help="Context budget in characters (default from RAG_GENERATION__CONTEXT_CHAR_BUDGET).",
+    answers.add_argument("corpus", type=Path, help="Directory of documents to answer from.")
+    answers.add_argument("dataset", type=Path, help="JSONL file of judged queries.")
+    _add_chunking_options(answers)
+    _add_retrieval_options(answers, default=RetrievalMethod.BM25)
+    _add_generation_options(answers)
+    answers.add_argument(
+        "--output", type=Path, help="Write the full report, answers included, to this JSON file."
     )
 
     serve = commands.add_parser(
@@ -139,6 +158,17 @@ def _parser() -> argparse.ArgumentParser:
     serve.add_argument("--host", default="127.0.0.1", help="Address (default: %(default)s).")
     serve.add_argument("--port", type=int, default=8000, help="Port (default: %(default)s).")
     return parser
+
+
+def _add_generation_options(command: argparse.ArgumentParser) -> None:
+    command.add_argument(
+        "--top-k", type=int, help="Passages to retrieve (default from RAG_GENERATION__TOP_K)."
+    )
+    command.add_argument(
+        "--context-chars",
+        type=int,
+        help="Context budget in characters (default from RAG_GENERATION__CONTEXT_CHAR_BUDGET).",
+    )
 
 
 def _add_retrieval_options(command: argparse.ArgumentParser, *, default: RetrievalMethod) -> None:
@@ -327,10 +357,21 @@ def _generation_settings(args: argparse.Namespace) -> GenerationSettings:
     return GenerationSettings.model_validate(values)
 
 
-def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
-    if not args.question.strip():
-        print("error: the question must not be empty", file=err)
-        return EXIT_USAGE
+@dataclass(frozen=True)
+class _Answering:
+    """What ``ask`` and ``evaluate-answers`` need before they call the chat model."""
+
+    index: CorpusIndex
+    chat_model: ChatModel
+    generation: GenerationSettings
+    embedder: Embedder | None
+
+
+def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | int:
+    """Settings, clients and index for answering, or the exit code of the problem reported.
+
+    The caller closes the clients of a returned ``_Answering``.
+    """
     if args.rerank_depth is not None and args.reranker is None:
         print("error: --rerank-depth needs --reranker", file=err)
         return EXIT_USAGE
@@ -354,39 +395,103 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_NO_MODEL
 
     embedder = build_embedder(embedding_settings) if retrieval.uses_embeddings else None
+    index: CorpusIndex | None = None
     try:
         index = _load_index(corpus, chunking, retrieval, embedder, reranking, err)
+    except EmbeddingError as exc:
+        return _report_answering_error(exc, err)
+    finally:
         if index is None:
-            return EXIT_USAGE
+            _close(chat_model, embedder)
+    if index is None:
+        return EXIT_USAGE
+    return _Answering(index, chat_model, generation, embedder)
+
+
+def _report_answering_error(error: GenerationError | EmbeddingError, err: TextIO) -> int:
+    """Print a one-line message and return the exit code."""
+    if isinstance(error, ChatProviderError) and error.status_code is None:
+        print(
+            f"error: could not reach the chat model server ({error}). Start an "
+            "OpenAI-compatible server (for example Ollama) or set RAG_GENERATION__BASE_URL.",
+            file=err,
+        )
+        return EXIT_NO_MODEL
+    if isinstance(error, ChatProviderError):
+        problem = "chat model request failed"
+    elif isinstance(error, GenerationError):
+        problem = "generation failed"
+    else:
+        problem = "embedding failed"
+    print(f"error: {problem}: {error}", file=err)
+    return EXIT_FAILURES
+
+
+def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    if not args.question.strip():
+        print("error: the question must not be empty", file=err)
+        return EXIT_USAGE
+    ready = _prepare_answering(args, err)
+    if isinstance(ready, int):
+        return ready
+    try:
         answer = generate_answer(
             args.question,
-            index.retriever,
-            chat_model,
-            index.documents,
-            generation,
-            source_root=corpus,
+            ready.index.retriever,
+            ready.chat_model,
+            ready.index.documents,
+            ready.generation,
+            source_root=args.corpus,
         )
-    except ChatProviderError as exc:
-        if exc.status_code is None:
-            print(
-                f"error: could not reach the chat model server ({exc}). Start an "
-                "OpenAI-compatible server (for example Ollama) or set RAG_GENERATION__BASE_URL.",
-                file=err,
-            )
-            return EXIT_NO_MODEL
-        print(f"error: chat model request failed: {exc}", file=err)
-        return EXIT_FAILURES
-    except GenerationError as exc:
-        print(f"error: generation failed: {exc}", file=err)
-        return EXIT_FAILURES
-    except EmbeddingError as exc:
-        print(f"error: embedding failed: {exc}", file=err)
-        return EXIT_FAILURES
+    except (GenerationError, EmbeddingError) as exc:
+        return _report_answering_error(exc, err)
     finally:
-        _close(chat_model, embedder)
+        _close(ready.chat_model, ready.embedder)
 
     _print_answer(answer, out)
     return EXIT_OK
+
+
+def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    output: Path | None = args.output
+    if output is not None and output.is_dir():
+        print(f"error: --output {output} is a directory", file=err)
+        return EXIT_USAGE
+    try:
+        dataset = load_dataset(args.dataset)
+    except DatasetError as exc:
+        print(f"error: {exc}", file=err)
+        return EXIT_USAGE
+    ready = _prepare_answering(args, err)
+    if isinstance(ready, int):
+        return ready
+    try:
+        report = evaluate_answers(
+            dataset,
+            ready.index.retriever,
+            ready.chat_model,
+            ready.index.documents,
+            ready.generation,
+            source_root=args.corpus,
+        )
+    except (GenerationError, EmbeddingError) as exc:
+        return _report_answering_error(exc, err)
+    finally:
+        _close(ready.chat_model, ready.embedder)
+
+    _print_answer_report(report, out)
+    if output is not None:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
+        print(f"wrote {output}", file=out)
+    return EXIT_FAILURES if report.overall.failed else EXIT_OK
+
+
+def _print_answer_report(report: AnswerReport, out: TextIO) -> None:
+    print(report.summary(), file=out)
+    for query in report.queries:
+        if query.outcome == "failed":
+            print(f"  FAILED {query.query_id}: {query.error}", file=out)
 
 
 def _load_index(
@@ -518,6 +623,8 @@ def main(
         return _evaluate(args, out, err)
     if args.command == "ask":
         return _ask(args, out, err)
+    if args.command == "evaluate-answers":
+        return _evaluate_answers(args, out, err)
     if args.command == "serve":
         return _serve(args, out, err)
     raise AssertionError(f"unhandled command {args.command!r}")

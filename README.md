@@ -92,13 +92,19 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   document and exact character span. Out-of-range markers and answers without citations are
   reported, not hidden. `ScriptedChatModel` is a deterministic test double that replays canned
   replies; it is not a language model. See `docs/adr/0007-generation-and-citations.md`.
+- **Answer evaluation** (`rag_system.evaluation.answers`): asks the chat model every query of a
+  judged dataset and scores the citations against the judged evidence (citation precision,
+  evidence coverage, invalid markers, uncited and declined answers), split by whether the evidence
+  was in the context at all. No judge model is used, and no real model has been scored yet. See
+  [Evaluating answers](#evaluating-answers) and `docs/adr/0010-answer-evaluation.md`.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
   `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` with
   `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
-  (BM25 by default, same retriever and reranker options); `python -m rag_system serve <corpus>`
+  (BM25 by default, same retriever and reranker options); `python -m rag_system evaluate-answers
+  <corpus> <dataset>` scores a chat model's answers on a dataset; `python -m rag_system serve <corpus>`
   serves the same pipeline over HTTP.
 - **HTTP API** (`rag_system.api`): a FastAPI app with `GET /health`, `POST /search` and
   `POST /ask` over an index built once at startup, with one error format and no internal details
@@ -110,7 +116,7 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 ## Planned (not implemented yet)
 
 pgvector storage (Docker), document-level metadata filters, a model-backed reranker (measured
-against the recorded lexical baseline), answer evaluation (groundedness, relevance), streaming and token-aware
+against the recorded lexical baseline), judged groundedness and relevance of answers, streaming and token-aware
 context budgets for generation, ingestion over HTTP and Docker packaging.
 
 ## Setup
@@ -296,6 +302,30 @@ print(report.summary())
 {"id": "q1", "query": "install python homebrew macos", "passages": [{"text": "Install Python with Homebrew", "grade": 2}]}
 ```
 
+## Evaluating answers
+
+```powershell
+$env:RAG_GENERATION__MODEL = "llama3.1:8b"
+.venv\Scripts\python -m rag_system evaluate-answers benchmarks\driftwood\v2\corpus benchmarks\driftwood\v2\queries.jsonl --output answers.json
+```
+
+The command asks every query once, takes the same chunking, retriever, reranker and context options
+as `ask`, and prints three columns: all queries, queries whose evidence was in the context, and
+queries whose evidence was missing from it (a retrieval miss, where declining is the right answer).
+
+| Score | Meaning |
+| --- | --- |
+| `citation_precision` | Cited passages that contain judged evidence / cited passages |
+| `evidence_coverage` | Judged passages inside cited passages / judged passages |
+| `context_coverage` | Judged passages sent to the model / judged passages; the ceiling for coverage |
+| `invalid_marker_share` | Cited numbers that name no passage / cited numbers |
+
+These scores say whether an answer cites the right passages, not whether its wording is correct.
+A mean covers only the answers a score is defined for, so read it with the `cited`, `uncited` and
+`declined` counts. A query whose request fails is listed and the run goes on (exit code 1); three
+failed requests in a row end it. There are no results to show yet: no live model has been run in
+this repository.
+
 ## Benchmark: the Driftwood set
 
 Two versions, each with its own corpus, queries and results file. v2 was added beside v1 rather
@@ -417,7 +447,8 @@ src/rag_system/
   storage/         VectorStore protocol, exact in-memory store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
   reranking/       Reranker protocol, lexical-coverage baseline, RerankingRetriever, factory
-  evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records
+  evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records,
+                   answer scoring
   generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
                    context assembly, prompt, citation parsing, generate_answer
   corpus_index.py  a corpus folder ingested, chunked and indexed in one step
@@ -436,5 +467,6 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0005-keyword-and-hybrid-retrieval.md` for BM25 and rank fusion,
 `docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version,
 `docs/adr/0007-generation-and-citations.md` for generation and citations,
-`docs/adr/0008-reranking.md` for reranking and
-`docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging.
+`docs/adr/0008-reranking.md` for reranking,
+`docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging and
+`docs/adr/0010-answer-evaluation.md` for answer evaluation.

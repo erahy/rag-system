@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-15 (session 9)
+Last updated: 2026-12-16 (session 10)
 
 ## Objective
 
@@ -38,7 +38,8 @@ src/rag_system/
                    by evidence passages, evaluate_retrieval -> RetrievalReport, experiment.py
                    (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
                    retrieval and reranking settings, schema v3; v1/v2 records still load and replay;
-                   append/load JSONL)
+                   append/load JSONL); answers.py (evaluate_answers -> AnswerReport: citations scored
+                   against judged evidence, no judge model)
   generation/      ChatModel protocol (sync), OpenAICompatibleChatModel (httpx, retries, strict
                    response checks incl. finish_reason=length), ScriptedChatModel (deterministic
                    test double, not an LLM), assemble_context (rank-numbered passages under a
@@ -53,6 +54,7 @@ src/rag_system/
                    one log line per request, last-resort 500)
   observability.py JsonFormatter, configure_json_logging, request_id_var (context variable)
   cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars]
+                   | evaluate-answers <corpus> <dataset> [--output report.json]
                    | serve <corpus> [--host --port + chunking / retriever / reranker options]
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
@@ -74,12 +76,12 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; no model-backed reranker) |
-| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); no answer metrics) |
+| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, not yet run on a real model; no judged groundedness or relevance) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0009; no Docker) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0010; no Docker) |
 
 Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
 (Week 3) and experimentation (Week 4) are ahead of plan. As of 2026-12-11 the end-to-end path
@@ -146,16 +148,27 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - 2026-12-15: fixed `ask` ending in a `UnicodeEncodeError` (after the model had answered) when the
   answer holds characters the console or pipe encoding lacks; they are now printed escaped.
 
+- 2026-12-16: answer evaluation (`evaluation/answers.py`, `evaluate-answers`): citation precision,
+  evidence coverage, context coverage and invalid-marker share per query and as means, split by
+  whether the evidence was in the context; failed queries recorded, three provider errors in a row
+  end the run; `ask` and `evaluate-answers` share their setup and error reporting in `cli.py`.
+  22 new tests, ADR 0010.
+
 ## Remaining tasks
 
 - A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
 - pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
-- Answer groundedness and relevance metrics (retrieval set is now 64 queries on v2).
+- Judged groundedness and relevance of answers (needs a judge model); corpus and dataset
+  fingerprints in the answer report.
 - A live generation run (prompt wording and citation-following by a real model are unverified).
-- Answer groundedness / citation-correctness metrics over the benchmark.
 - Ingestion over HTTP (with the persistent store), Docker.
 
 ## Known bugs and limitations
+
+- Answer evaluation scores citations, not wording: a false sentence citing the right passage scores
+  full marks, and evidence the dataset does not list lowers citation precision. It has only scored
+  scripted replies. The report has no corpus or dataset fingerprint, and a run that stops on provider
+  errors loses the answers it had.
 
 - HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); the
   index is in memory and rebuilt on every start; each `/ask` holds a worker thread for as long as
@@ -217,6 +230,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-16: `pytest` 631 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 60 source
+files) clean. No live model run (no model server or key on this PC).
 
 2026-12-15: `pytest` 609 passed, including one that starts `python -m rag_system serve` and calls it
 over HTTP; `ruff check`, `ruff format --check`, `mypy src` (strict, 59 source files) clean. No live
@@ -281,26 +297,26 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   exit codes; no `/ingest` until there is a persistent store; unreachable provider = 503, bad
   provider answer = 502, details only in the log; questions and answers are never logged.
 
+- ADR 0010: answers are scored by their citations against judged evidence, split by whether the
+  evidence reached the model; undefined scores are None; no results row until a real model made it.
+
 - ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
   v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
 
 ## Recommended next tasks
 
-1. Answer-quality evaluation over the Driftwood queries: citation correctness against the judged
-   evidence passages first (deterministic), then groundedness and relevance.
+1. GitHub Actions CI (ruff, mypy, pytest) on Linux and Windows, so the test claims are verifiable.
 2. A model-backed reranker behind the `Reranker` protocol (a Jina / Cohere-style HTTP rerank
    endpoint, mocked-transport tests), measured against the lexical baseline once a server exists.
-3. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
-4. A live `ask` run against Ollama once a model server exists here (user action).
+3. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
+   action); add corpus and dataset fingerprints to the answer report before recording the result.
+4. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
 5. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
    PostgreSQL 16), then ingestion over HTTP.
 
 ## Exact next step
 
-Add `src/rag_system/evaluation/answers.py`: `evaluate_answers(dataset, index, chat_model,
-generation)` asks every dataset query and scores each `Answer` without a judge model: citation
-precision (cited passages that contain a judged evidence passage / cited passages), evidence
-coverage (judged passages cited / judged passages), share of invalid markers, uncited answers and
-declined answers, split by whether the evidence was in the context at all (a retrieval miss is not
-a generation failure). Report per query and means, add `evaluate-answers` to the CLI, and test it
-with `ScriptedChatModel`. Do not commit a results row until a real model has produced it.
+Add `.github/workflows/ci.yml`: on push and pull request, Python 3.12 and 3.14 on ubuntu-latest and
+3.14 on windows-latest, `pip install -e ".[dev]"`, then `ruff check .`, `ruff format --check .`,
+`mypy src` and `pytest`. Fix whatever only fails on Linux or 3.12 (the suite has only ever run on
+Windows with 3.14). Then start the model-backed reranker.

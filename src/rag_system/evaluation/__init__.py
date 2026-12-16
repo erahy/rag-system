@@ -1,5 +1,12 @@
-"""Retrieval evaluation: judged datasets, ranking metrics and a report runner."""
+"""Evaluation: judged datasets, retrieval metrics, experiment records and answer scoring."""
 
+from rag_system.evaluation.answers import (
+    AnswerEvaluation,
+    AnswerGroup,
+    AnswerReport,
+    evaluate_answers,
+    score_answer,
+)
 from rag_system.evaluation.dataset import (
     DatasetError,
     EvalQuery,
@@ -24,6 +31,9 @@ from rag_system.evaluation.retrieval import (
 
 __all__ = [
     "DEFAULT_K_VALUES",
+    "AnswerEvaluation",
+    "AnswerGroup",
+    "AnswerReport",
     "DatasetError",
     "EvalQuery",
     "EvidencePassage",
@@ -32,6 +42,7 @@ __all__ = [
     "QueryEvaluation",
     "RetrievalReport",
     "append_record",
+    "evaluate_answers",
     "evaluate_retrieval",
     "load_dataset",
     "load_records",
@@ -41,4 +52,5 @@ __all__ = [
     "recall_at_k",
     "reciprocal_rank",
     "run_experiment",
+    "score_answer",
 ]
