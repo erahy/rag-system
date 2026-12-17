@@ -1,5 +1,7 @@
 # rag-system
 
+[![CI](https://github.com/erahy/rag-system/actions/workflows/ci.yml/badge.svg)](https://github.com/erahy/rag-system/actions/workflows/ci.yml)
+
 A modular retrieval-augmented generation (RAG) system, built step by step.
 
 ## What exists today
@@ -121,7 +123,7 @@ context budgets for generation, ingestion over HTTP and Docker packaging.
 
 ## Setup
 
-Requires Python 3.12 or newer.
+Requires Python 3.12 or newer (CI runs ruff, mypy and pytest on Ubuntu with 3.12 and 3.14).
 
 ```powershell
 python -m venv .venv
