@@ -17,6 +17,23 @@ jobs:
       fail-fast: false
       matrix:
         python-version: ["3.12", "3.14"]
+    services:
+      pgvector:
+        image: pgvector/pgvector:0.8.1-pg16
+        env:
+          POSTGRES_USER: rag
+          POSTGRES_PASSWORD: rag
+          POSTGRES_DB: rag
+        ports:
+          - 5442:5432
+        options: >-
+          --health-cmd "pg_isready -U rag -d rag"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
+    env:
+      # Throwaway CI service credentials; the pgvector tests are skipped without this variable.
+      PGVECTOR_TEST_DSN: postgresql://rag:rag@127.0.0.1:5442/rag
     steps:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6

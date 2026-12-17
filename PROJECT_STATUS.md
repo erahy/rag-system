@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-17 (session 11)
+Last updated: 2026-12-17 (session 11, plus an afternoon session)
 
 ## Objective
 
@@ -72,7 +72,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 2 | Document ingestion | Done (txt, md, html, pdf) |
 | 3 | Parsing and chunking | Done (fixed, recursive, markdown) |
 | 4 | Embedding provider abstraction | Done (hashing + OpenAI-compatible HTTP; HTTP not run against a live service) |
-| 5 | Vector storage | Partial (VectorStore protocol + exact in-memory store; pgvector blocked on Docker this session) |
+| 5 | Vector storage | Done for the store (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012); not yet selectable from CLI/API, no ANN index |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; no model-backed reranker) |
@@ -81,7 +81,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0011, CI badge; no Docker) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0012, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -96,6 +96,12 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Completed tasks
 
+- 2026-12-17 (afternoon): `PgVectorStore` (`storage/pgvector.py`): one table per collection bound to its
+  model and dimension, transactional upserts, jsonb metadata filters, exact cosine search with the
+  ADR 0011 tie order (`COLLATE "C"`), typed errors for unreachable databases and model mismatches;
+  `compose.yaml` (pgvector 0.8.1, 127.0.0.1:5442), `pgvector` extra, CI service container; 16 tests
+  against a real database, including all Driftwood v2 queries compared with the in-memory store
+  (6 of 640 top-10 positions reordered within near-ties caused by float4 storage); ADR 0012.
 - 2026-12-17: GitHub Actions CI (`ci.yml`: ruff, ruff format, mypy, pytest on Ubuntu, Python 3.12 and
   3.14) and `.gitattributes` with `eol=lf`. Its first run failed the benchmark replay test: tied
   scores were ordered by chunk id, which hashes the absolute source path, so results changed with the
@@ -169,7 +175,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 ## Remaining tasks
 
 - A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
-- pgvector storage (docker compose) implementing VectorStore; document-level metadata filters.
+- Select the pgvector store from settings, CLI and API; an HNSW index measured against exact search;
+  document-level metadata filters.
 - Judged groundedness and relevance of answers (needs a judge model); corpus and dataset
   fingerprints in the answer report.
 - A live generation run (prompt wording and citation-following by a real model are unverified).
@@ -216,12 +223,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - Embeddings are not wired into the CLI; no per-input token-limit handling, no
   model-specific query/document prefixes, `close()` is not part of the `Embedder` protocol.
 - PDF loading is only tested against a generated Helvetica fixture.
-- Docker Desktop did not start its engine on 2026-12-07 (processes up, no engine pipe after
-  ~40 min), and `docker info` again gave no answer within 60 s on 2026-12-08. The known fix on
-  this PC (kill Docker, rename `%LOCALAPPDATA%/Docker/run` and `docker-secrets-engine` aside,
-  restart) was not applied by the unattended sessions because it also restarts other local
-  container stacks on this machine; it needs the user present or an explicit go-ahead in a live
-  session.
+- Docker ran on 2026-12-17 after the user started Docker Desktop (it had not answered on 2026-12-07
+  and 2026-12-08). Other container stacks run on this PC: never restart Docker or touch them
+  unattended; the pgvector container is `rag-system-pgvector-1` on 127.0.0.1:5442. If Docker does
+  not answer, the pgvector tests are skipped locally and still run in CI.
 - The Driftwood benchmark is small and synthetic; 1000-character chunks score higher partly
   because the corpus is only 13 chunks at that size.
 - `InMemoryVectorStore` is O(chunks x dimensions) per query in pure Python.
@@ -239,11 +244,14 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   which only a semantic embedder can address; one `para-` query moves that group's mean by ~0.077.
 - Query type in v2 is carried only by the id prefix (`id-` / `para-`), because the dataset
   format rejects extra fields; the tests enforce what each prefix promises.
-- PostgreSQL 16 is installed natively on this PC, but without the pgvector extension, so it is
-  not a Docker-free route yet.
+- pgvector scores are single precision: exact in-memory ties can come back in another order (ADR
+  0012). One connection per store, no pool; no ANN index.
 - BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-17 (afternoon): `pytest` 649 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 633
+passed and 16 skipped without it; ruff, ruff format, mypy (61 source files) clean.
 
 2026-12-17: `pytest` 633 passed locally (Windows, Python 3.14); `ruff check`, `ruff format --check`,
 `mypy src` (strict, 60 source files) clean; benchmark replay test also passes from a copy of the repo
@@ -330,16 +338,17 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
    endpoint, mocked-transport tests), measured against the lexical baseline once a server exists.
 2. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
    action); add corpus and dataset fingerprints to the answer report before recording the result.
-3. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
-4. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
-   PostgreSQL 16), then ingestion over HTTP.
+3. A Dockerfile for `serve` (Docker runs on this PC since 2026-12-17, when the user starts it).
+4. Wire `PgVectorStore` into settings, `evaluate`, `ask` and `serve` (persistent index, ingest once),
+   then ingestion over HTTP and an HNSW index measured against exact search.
 
 ## Exact next step
 
-Add `reranking/http.py`: an `HTTPReranker` for Jina / Cohere-style `POST /rerank` endpoints
-(`query`, `documents`, `top_n` in; `results[{index, relevance_score}]` out), settings under
-`RAG_RERANKING__*` (base URL, model, optional key, timeout, retries), typed provider errors as in
-`embeddings/openai_compatible.py`, ties kept in first-stage order, and `--reranker http` on `evaluate`
-and `ask`. Test it with `httpx.MockTransport` only, and record no results row until a real reranker
-has produced it. CI runs on Ubuntu only; Windows is the development machine, where every session
-runs the suite.
+Make the pgvector store usable: `StorageSettings` (`RAG_STORAGE__BACKEND=memory|pgvector`,
+`RAG_STORAGE__DATABASE_URL` as `SecretStr`, `RAG_STORAGE__COLLECTION`), a `build_store(settings,
+embedder)` factory used by `_first_stage_retriever`, `CorpusIndex` and `serve`, and an `index`
+command that ingests a corpus into a collection once, so `ask` / `serve` can reuse it without
+re-embedding (skip chunks whose ids are already stored). Test with the compose database
+(`PGVECTOR_TEST_DSN`), including a `serve` process restart that keeps its index. Then the HTTP
+reranker (`reranking/http.py`, mocked transport only). CI runs on Ubuntu only; Windows is the
+development machine, where every session runs the suite.

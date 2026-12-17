@@ -1,0 +1,249 @@
+"""PostgreSQL + pgvector store with exact cosine search (ADR 0012).
+
+Each collection is one table, ``rag_chunks_<collection>``, bound to one embedding model and
+dimension through a row in ``rag_collections``; opening a collection with another model or size
+raises :class:`EmbeddingMismatchError`. Vectors are stored L2-normalized, as in the in-memory
+store, so the inner product is the cosine similarity. There is no approximate index: every query
+scans the collection, so results match :class:`InMemoryVectorStore` up to pgvector's single
+precision, and the tie order is the one :func:`ranking_key` defines (text compared byte-wise with
+``COLLATE "C"``, which for UTF-8 is code-point order, as in Python).
+"""
+
+import json
+import math
+import re
+from collections.abc import Sequence
+from types import TracebackType
+from typing import Any, Final, Self, cast
+
+import psycopg
+from psycopg import sql
+
+from rag_system.embeddings.base import Vector
+from rag_system.models import Chunk, Metadata
+from rag_system.storage.base import (
+    DOCUMENT_ID_KEY,
+    EmbeddingMismatchError,
+    MetadataFilter,
+    SearchHit,
+    StorageError,
+)
+
+_COLLECTION_NAME: Final = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+MAX_DIMENSIONS: Final = 16000
+"""pgvector's limit for the ``vector`` type."""
+
+
+class StorageUnavailableError(StorageError):
+    """The database could not be reached or refused the connection."""
+
+
+class PgVectorStore:
+    """A :class:`~rag_system.storage.base.VectorStore` in PostgreSQL with the pgvector extension.
+
+    Holds one connection; close it with :meth:`close` or use the store as a context manager.
+    """
+
+    def __init__(
+        self,
+        conninfo: str,
+        *,
+        model_name: str,
+        dimensions: int,
+        collection: str = "default",
+    ) -> None:
+        """Connect, create the extension and tables if needed, and check the collection's model.
+
+        Raises:
+            ValueError: empty model name, dimensions out of range, or an invalid collection name.
+            StorageUnavailableError: the database cannot be reached.
+            EmbeddingMismatchError: the collection exists for another model or dimension.
+        """
+        if not model_name.strip():
+            raise ValueError("model_name must not be empty")
+        if not 1 <= dimensions <= MAX_DIMENSIONS:
+            raise ValueError(f"dimensions must be between 1 and {MAX_DIMENSIONS}, got {dimensions}")
+        if not _COLLECTION_NAME.match(collection):
+            raise ValueError(
+                f"invalid collection name {collection!r}: lowercase letters, digits and '_', "
+                "starting with a letter, at most 40 characters"
+            )
+        self._model_name = model_name
+        self._dimensions = dimensions
+        self._collection = collection
+        self._table = sql.Identifier(f"rag_chunks_{collection}")
+        try:
+            self._conn = psycopg.connect(conninfo, autocommit=True)
+        except psycopg.OperationalError as error:
+            raise StorageUnavailableError(f"cannot connect to PostgreSQL: {error}") from error
+        try:
+            self._set_up()
+        except BaseException:
+            self._conn.close()
+            raise
+
+    @property
+    def model_name(self) -> str:
+        return self._model_name
+
+    @property
+    def dimensions(self) -> int:
+        return self._dimensions
+
+    @property
+    def collection(self) -> str:
+        return self._collection
+
+    def __len__(self) -> int:
+        row = self._conn.execute(sql.SQL("SELECT count(*) FROM {}").format(self._table)).fetchone()
+        return int(row[0]) if row else 0
+
+    def add(self, chunks: Sequence[Chunk], vectors: Sequence[Vector]) -> None:
+        """Upsert chunks with their vectors (stored L2-normalized), in one transaction.
+
+        Raises:
+            ValueError: ``chunks`` and ``vectors`` differ in length.
+            EmbeddingMismatchError: a vector has the wrong number of dimensions.
+        """
+        if len(chunks) != len(vectors):
+            raise ValueError(f"{len(chunks)} chunks but {len(vectors)} vectors")
+        rows = [
+            (
+                chunk.id,
+                chunk.document_id,
+                chunk.index,
+                chunk.text,
+                chunk.start,
+                chunk.end,
+                json.dumps(chunk.metadata),
+                _literal(self._normalize(vector)),
+            )
+            for chunk, vector in zip(chunks, vectors, strict=True)
+        ]
+        statement = sql.SQL(
+            "INSERT INTO {} (id, document_id, chunk_index, text, start_offset, end_offset, "
+            "metadata, embedding) VALUES (%s, %s, %s, %s, %s, %s, %s::jsonb, %s::vector) "
+            "ON CONFLICT (id) DO UPDATE SET document_id = EXCLUDED.document_id, "
+            "chunk_index = EXCLUDED.chunk_index, text = EXCLUDED.text, "
+            "start_offset = EXCLUDED.start_offset, end_offset = EXCLUDED.end_offset, "
+            "metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding"
+        ).format(self._table)
+        with self._conn.transaction(), self._conn.cursor() as cursor:
+            cursor.executemany(statement, rows)
+
+    def search(self, query: Vector, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
+        """The ``k`` chunks most similar to ``query`` (cosine), best first.
+
+        ``where`` keys other than ``document_id`` match with jsonb containment, so a boolean and a
+        number never match each other (in memory, ``True == 1``). A zero query vector matches
+        nothing.
+        """
+        if k < 1:
+            raise ValueError(f"k must be positive, got {k}")
+        unit_query = self._normalize(query)
+        if not any(unit_query):
+            return []
+        conditions: list[sql.Composable] = []
+        parameters: list[Any] = [_literal(unit_query)]
+        metadata = {key: value for key, value in (where or {}).items() if key != DOCUMENT_ID_KEY}
+        if metadata:
+            conditions.append(sql.SQL("metadata @> %s::jsonb"))
+            parameters.append(json.dumps(metadata))
+        if where and DOCUMENT_ID_KEY in where:
+            conditions.append(sql.SQL("document_id = %s"))
+            parameters.append(where[DOCUMENT_ID_KEY])
+        filter_clause = (
+            sql.SQL("WHERE ") + sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("")
+        )
+        statement = sql.SQL(
+            "SELECT id, document_id, chunk_index, text, start_offset, end_offset, metadata, "
+            "-(embedding <#> q.v) AS score FROM {} CROSS JOIN (SELECT %s::vector AS v) AS q "
+            '{} ORDER BY score DESC, text COLLATE "C", start_offset, id LIMIT %s'
+        ).format(self._table, filter_clause)
+        parameters.append(k)
+        rows = self._conn.execute(statement, parameters).fetchall()
+        return [
+            SearchHit(
+                Chunk(
+                    id=row[0],
+                    document_id=row[1],
+                    index=row[2],
+                    text=row[3],
+                    start=row[4],
+                    end=row[5],
+                    metadata=cast(Metadata, row[6]),
+                ),
+                float(row[7]),
+            )
+            for row in rows
+        ]
+
+    def drop(self) -> None:
+        """Delete the collection's table and its registration. The store is unusable afterwards."""
+        with self._conn.transaction():
+            self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(self._table))
+            self._conn.execute("DELETE FROM rag_collections WHERE name = %s", (self._collection,))
+
+    def close(self) -> None:
+        self._conn.close()
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        traceback: TracebackType | None,
+    ) -> None:
+        self.close()
+
+    def _set_up(self) -> None:
+        with self._conn.transaction():
+            # Serializes concurrent first-time setup of the same database.
+            self._conn.execute("SELECT pg_advisory_xact_lock(hashtext('rag_system_setup'))")
+            self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            self._conn.execute(
+                "CREATE TABLE IF NOT EXISTS rag_collections ("
+                "name text PRIMARY KEY, model_name text NOT NULL, dimensions integer NOT NULL)"
+            )
+            self._conn.execute(
+                "INSERT INTO rag_collections (name, model_name, dimensions) VALUES (%s, %s, %s) "
+                "ON CONFLICT (name) DO NOTHING",
+                (self._collection, self._model_name, self._dimensions),
+            )
+            row = self._conn.execute(
+                "SELECT model_name, dimensions FROM rag_collections WHERE name = %s",
+                (self._collection,),
+            ).fetchone()
+            if row is None:  # pragma: no cover - inserted or present above
+                raise StorageError(f"collection {self._collection!r} was not registered")
+            if (row[0], row[1]) != (self._model_name, self._dimensions):
+                raise EmbeddingMismatchError(
+                    f"collection {self._collection!r} holds {row[0]} ({row[1]} dims), "
+                    f"not {self._model_name} ({self._dimensions} dims)"
+                )
+            self._conn.execute(
+                sql.SQL(
+                    "CREATE TABLE IF NOT EXISTS {} ("
+                    "id text PRIMARY KEY, document_id text NOT NULL, "
+                    "chunk_index integer NOT NULL, text text NOT NULL, "
+                    "start_offset integer NOT NULL, end_offset integer NOT NULL, "
+                    "metadata jsonb NOT NULL, embedding vector({}) NOT NULL)"
+                ).format(self._table, sql.Literal(self._dimensions))
+            )
+
+    def _normalize(self, vector: Vector) -> Vector:
+        if len(vector) != self._dimensions:
+            raise EmbeddingMismatchError(
+                f"vector has {len(vector)} dimensions, store '{self._model_name}' "
+                f"expects {self._dimensions}"
+            )
+        norm = math.sqrt(math.fsum(value * value for value in vector))
+        if norm == 0.0:
+            return [0.0] * self._dimensions
+        return [value / norm for value in vector]
+
+
+def _literal(vector: Vector) -> str:
+    return "[" + ",".join(repr(float(value)) for value in vector) + "]"

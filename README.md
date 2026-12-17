@@ -44,7 +44,14 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   `search(query_vector, k, where)` with exact-match metadata filters and a `document_id`
   filter) and `InMemoryVectorStore`, exact brute-force cosine search. A store is bound to one
   embedding model and dimension and refuses vectors from another. It is meant for tests, small
-  corpora and as the exact reference for evaluation; pgvector is the planned persistent store.
+  corpora and as the exact reference for evaluation. `PgVectorStore`
+  (`rag_system.storage.pgvector`, install the `pgvector` extra) keeps the same contract in
+  PostgreSQL with pgvector: one table per collection, bound to its embedding model and dimension,
+  upserts in one transaction, jsonb metadata filters, exact cosine search with the same tie order.
+  pgvector stores single-precision floats, so scores differ from the in-memory store by about
+  1e-8 and exact ties can come back in another order: on Driftwood v2, 6 of 640 top-10 positions
+  hold another member of a near-tie, and no other position differs (a test checks this). It is not
+  yet selectable from the CLI or the API. See ADR 0012.
 - **Retrieval** (`rag_system.retrieval`): three retrievers behind one `Retriever` protocol
   (`retrieve(query, k, where)`, best first, ties ordered by chunk text and offset, same metadata and
   `document_id` filters):
@@ -118,7 +125,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 
 ## Planned (not implemented yet)
 
-pgvector storage (Docker), document-level metadata filters, a model-backed reranker (measured
+Choosing the pgvector store from the CLI and API (with an approximate HNSW index for large
+corpora), document-level metadata filters, a model-backed reranker (measured
 against the recorded lexical baseline), judged groundedness and relevance of answers, streaming and token-aware
 context budgets for generation, ingestion over HTTP and Docker packaging.
 
@@ -134,6 +142,16 @@ python -m venv .venv
 On Linux or macOS use `.venv/bin/python` instead of `.venv\Scripts\python`.
 
 Copy `.env.example` to `.env` to change the defaults.
+
+The pgvector store and its tests need a PostgreSQL with pgvector. `compose.yaml` starts one on
+127.0.0.1:5442 (local-only credentials `rag` / `rag`); the tests are skipped unless
+`PGVECTOR_TEST_DSN` is set, and CI runs them against a service container:
+
+```powershell
+docker compose up -d --wait
+$env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
+.venv\Scripts\python -m pytest tests/test_storage_pgvector.py
+```
 
 ## Configuration
 
@@ -447,7 +465,7 @@ src/rag_system/
   ingestion/       loaders, registry, normalization, file and directory ingest
   chunking/        Chunker protocol, strategies, factory
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
-  storage/         VectorStore protocol, exact in-memory store
+  storage/         VectorStore protocol, exact in-memory store, pgvector store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
   reranking/       Reranker protocol, lexical-coverage baseline, RerankingRetriever, factory
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records,
