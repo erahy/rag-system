@@ -8,6 +8,7 @@ from rag_system.storage.base import (
     StorageError,
     VectorStore,
     matches,
+    ranking_key,
 )
 from rag_system.storage.memory import InMemoryVectorStore
 
@@ -20,4 +21,5 @@ __all__ = [
     "StorageError",
     "VectorStore",
     "matches",
+    "ranking_key",
 ]

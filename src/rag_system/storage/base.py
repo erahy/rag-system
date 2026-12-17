@@ -38,7 +38,7 @@ class VectorStore(Protocol):
 
     A store is bound to one embedding model and dimension. ``add`` upserts by chunk id, so
     re-indexing the same chunks is idempotent. ``search`` returns at most ``k`` hits, best first,
-    ties broken by chunk id so results are deterministic.
+    ties ordered by :func:`ranking_key` so results are the same on every machine.
     """
 
     @property
@@ -54,6 +54,17 @@ class VectorStore(Protocol):
     ) -> list[SearchHit]: ...
 
     def __len__(self) -> int: ...
+
+
+def ranking_key(hit: SearchHit) -> tuple[float, str, int, str]:
+    """Sort key for hits: best score first, ties by chunk text, then start offset, then id.
+
+    Ties are not broken by chunk id alone: ids hash the absolute source path, so the order of
+    tied chunks (and with it recorded benchmark results) would change with the checkout folder.
+    Text and offset are the same everywhere and do not depend on index order. Chunks that still
+    tie have identical text, so evidence-based relevance cannot tell them apart.
+    """
+    return (-hit.score, hit.chunk.text, hit.chunk.start, hit.chunk.id)
 
 
 def matches(chunk: Chunk, where: MetadataFilter | None) -> bool:

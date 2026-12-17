@@ -4,7 +4,7 @@ Each retriever returns its own top ``max(k, candidate_depth)`` chunks for the qu
 metadata filter. A chunk's fused score is the sum, over the retrievers that returned it, of
 ``1 / (rrf_k + rank)`` with ranks starting at 1; a retriever that did not return the chunk adds
 nothing. Only ranks are used, so BM25 scores and cosine similarities never have to be put on one
-scale. Fused ties (common: rank 1 + rank 2 equals rank 2 + rank 1) are broken by chunk id.
+scale. Fused ties (common: rank 1 + rank 2 equals rank 2 + rank 1) are ordered by ``ranking_key``.
 """
 
 import math
@@ -12,7 +12,7 @@ from collections.abc import Sequence
 
 from rag_system.models import Chunk
 from rag_system.retrieval.base import Retriever
-from rag_system.storage.base import MetadataFilter, SearchHit
+from rag_system.storage.base import MetadataFilter, SearchHit, ranking_key
 
 
 class HybridRetriever:
@@ -56,5 +56,5 @@ class HybridRetriever:
             SearchHit(chunks[chunk_id], math.fsum(parts))
             for chunk_id, parts in contributions.items()
         ]
-        hits.sort(key=lambda hit: (-hit.score, hit.chunk.id))
+        hits.sort(key=ranking_key)
         return hits[:k]

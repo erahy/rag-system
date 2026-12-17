@@ -75,6 +75,9 @@ Recorded 2026-12-10; 11 documents, 64 queries:
 | bm25 | recursive | 1000 / 150 | 27 | 0.508 | 0.828 | 0.875 | 0.672 | 0.671 |
 | hybrid | recursive | 1000 / 150 | 27 | 0.391 | 0.773 | 0.875 | 0.591 | 0.562 |
 
+The dense and hybrid markdown 300/50 rows were re-recorded on 2026-12-17 after a tie-order fix;
+see ADR 0011 for the current numbers.
+
 Recall@5 / MRR by query group, computed from the recorded per-query metrics:
 
 | Retriever | Chunking | v1 queries (31) | `id-` (20) | `para-` (13) |

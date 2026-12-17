@@ -48,12 +48,27 @@ class TestInMemoryVectorStore:
         [hit] = vectors.search([0, 1, 0], k=5)
         assert hit.score == pytest.approx(1.0)
 
-    def test_ties_are_broken_by_chunk_id(self) -> None:
-        chunks = chunks_of("one", "two", "three")
-        vectors = store()
-        vectors.add(chunks, [[1, 0, 0]] * 3)
-        hits = vectors.search([1, 0, 0], k=3)
-        assert [hit.chunk.id for hit in hits] == sorted(chunk.id for chunk in chunks)
+    def test_ties_are_ordered_by_text_then_offset_whatever_the_index_order(self) -> None:
+        chunks = chunks_of("one", "two", "three", "one")
+        for order in (chunks, chunks[::-1]):
+            vectors = store()
+            vectors.add(order, [[1, 0, 0]] * 4)
+            hits = vectors.search([1, 0, 0], k=4)
+            assert [(hit.chunk.text, hit.chunk.start) for hit in hits] == [
+                ("one", 0),
+                ("one", 14),
+                ("three", 8),
+                ("two", 4),
+            ]
+
+    def test_tie_order_does_not_depend_on_the_source_path(self) -> None:
+        orders = []
+        for source in ("/home/runner/work/doc.txt", "C:/Users/someone/doc.txt"):
+            chunks = chunks_of("gamma", "alpha", "beta", source=source)
+            vectors = store()
+            vectors.add(chunks, [[1, 0, 0]] * 3)
+            orders.append([hit.chunk.text for hit in vectors.search([1, 0, 0], k=3)])
+        assert orders == [["alpha", "beta", "gamma"]] * 2
 
     def test_metadata_filter_and_document_id(self) -> None:
         manual = chunks_of("install guide", source="a.md", kind="manual")

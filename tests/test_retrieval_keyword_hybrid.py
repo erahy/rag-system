@@ -120,7 +120,23 @@ class TestBM25Retrieval:
         retriever = bm25(*chunks_of("term a", "term b", "term c"))
         assert len(retriever.retrieve("term", 2)) == 2
 
-    def test_ties_are_broken_by_chunk_id_whatever_the_index_order(self) -> None:
+    def test_ties_are_ordered_by_text_whatever_the_index_order_or_source_path(self) -> None:
+        for prefix in ("/home/runner/work", "C:/Users/someone"):
+            chunks = [
+                *chunks_of("words bravo", source=f"{prefix}/b.md"),
+                *chunks_of("words alpha", source=f"{prefix}/a.md"),
+                *chunks_of("words charlie", source=f"{prefix}/c.md"),
+            ]
+            for order in (chunks, chunks[::-1]):
+                hits = bm25(*order).retrieve("words", 3)
+                assert [hit.chunk.text for hit in hits] == [
+                    "words alpha",
+                    "words bravo",
+                    "words charlie",
+                ]
+                assert len({hit.score for hit in hits}) == 1
+
+    def test_identical_chunks_fall_back_to_chunk_id_whatever_the_index_order(self) -> None:
         chunks = [
             chunk
             for source in ("c.md", "a.md", "b.md")
@@ -216,8 +232,8 @@ class TestHybridRetriever:
         assert [hit.score for hit in hybrid.retrieve("q", 10)] == pytest.approx([1 + 1 / 2, 1])
         assert [hit.chunk for hit in hybrid.retrieve("q", 10)] == [self.y, self.x]
 
-    def test_equal_fused_scores_are_ordered_by_chunk_id(self) -> None:
-        first, second = sorted([self.x, self.y], key=lambda chunk: chunk.id)
+    def test_equal_fused_scores_are_ordered_by_text(self) -> None:
+        first, second = self.x, self.y
         for a, b in ([first, second], [second, first]):
             hits = HybridRetriever([Ranked("a", [a, b]), Ranked("b", [b, a])]).retrieve("q", 2)
             assert [hit.chunk for hit in hits] == [first, second]

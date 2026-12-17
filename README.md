@@ -46,7 +46,7 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   embedding model and dimension and refuses vectors from another. It is meant for tests, small
   corpora and as the exact reference for evaluation; pgvector is the planned persistent store.
 - **Retrieval** (`rag_system.retrieval`): three retrievers behind one `Retriever` protocol
-  (`retrieve(query, k, where)`, best first, ties broken by chunk id, same metadata and
+  (`retrieve(query, k, where)`, best first, ties ordered by chunk text and offset, same metadata and
   `document_id` filters):
   - `DenseRetriever(embedder, store)`: indexes chunks in a vector store and returns the
     nearest ones for a query.
@@ -83,7 +83,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   fictional job queue, in Markdown, text and HTML) in two fingerprinted versions: v1 (7
   documents, 31 judged queries) and v2 (`v2/`: 11 documents, 64 queries mixing exact-identifier
   and paraphrased questions), each with its recorded baselines (v2 also with reranked rows). A
-  test re-runs every recorded row of both versions and requires identical metrics.
+  test re-runs every recorded row of both versions and requires identical metrics, on any machine
+  and in any checkout folder (CI runs it on Linux; ADR 0011).
 - **Generation with citations** (`rag_system.generation`): a synchronous `ChatModel` protocol
   (`complete(messages) -> str`) with `OpenAICompatibleChatModel`, an HTTP client for
   `POST {base_url}/chat/completions` (OpenAI, Ollama, vLLM, LM Studio) with the same retry,
@@ -352,9 +353,9 @@ from function words). Same retriever settings as v1 below:
 
 | Retriever | Chunking | Size / overlap | Chunks | Recall@1 | Recall@5 | Recall@10 | nDCG@10 | MRR |
 |---|---|---|---|---|---|---|---|---|
-| dense | markdown | 300 / 50 | 93 | 0.227 | 0.469 | 0.531 | 0.356 | 0.346 |
+| dense | markdown | 300 / 50 | 93 | 0.227 | 0.469 | 0.531 | 0.358 | 0.349 |
 | bm25 | markdown | 300 / 50 | 93 | 0.477 | 0.750 | 0.797 | 0.624 | 0.630 |
-| hybrid | markdown | 300 / 50 | 93 | 0.375 | 0.625 | 0.695 | 0.513 | 0.509 |
+| hybrid | markdown | 300 / 50 | 93 | 0.359 | 0.609 | 0.695 | 0.508 | 0.502 |
 | dense | recursive | 1000 / 150 | 27 | 0.211 | 0.578 | 0.789 | 0.431 | 0.375 |
 | bm25 | recursive | 1000 / 150 | 27 | 0.508 | 0.828 | 0.875 | 0.672 | 0.671 |
 | hybrid | recursive | 1000 / 150 | 27 | 0.391 | 0.773 | 0.875 | 0.591 | 0.562 |
@@ -377,7 +378,7 @@ rows without a reranker are repeated from the table above:
 |---|---|---|---|---|---|---|---|---|
 | bm25 | none | markdown | 300 / 50 | 0.477 | 0.750 | 0.797 | 0.624 | 0.630 |
 | bm25 | lexical_coverage, depth 20 | markdown | 300 / 50 | 0.531 | 0.727 | 0.797 | 0.644 | 0.660 |
-| hybrid | none | markdown | 300 / 50 | 0.375 | 0.625 | 0.695 | 0.513 | 0.509 |
+| hybrid | none | markdown | 300 / 50 | 0.359 | 0.609 | 0.695 | 0.508 | 0.502 |
 | hybrid | lexical_coverage, depth 20 | markdown | 300 / 50 | 0.531 | 0.695 | 0.727 | 0.610 | 0.635 |
 | bm25 | none | recursive | 1000 / 150 | 0.508 | 0.828 | 0.875 | 0.672 | 0.671 |
 | bm25 | lexical_coverage, depth 20 | recursive | 1000 / 150 | 0.539 | 0.805 | 0.906 | 0.683 | 0.686 |
@@ -400,7 +401,7 @@ How to read it:
   database tables for the first time?" on recursive 1000/150, a chunk matching `database`,
   `first`, `for`, `how`, `the`, `time` (6 of 10 terms) passes the evidence chunk, which BM25 had
   first and which matches `create`, `database`, `tables`, `the` (4 of 10).
-- Over hybrid the gain is larger (MRR 0.509 to 0.635 and 0.562 to 0.652), but hybrid here fuses
+- Over hybrid the gain is larger (MRR 0.502 to 0.635 and 0.562 to 0.652), but hybrid here fuses
   BM25 with the token-hashing baseline, so the reranker is mostly undoing the noise that fusion
   added. Reranked hybrid is at or below reranked BM25 on every metric in the table, and its MRR
   about matches (markdown) or trails (recursive) BM25 without a reranker.
@@ -422,12 +423,12 @@ hybrid is reciprocal rank fusion of those two (k = 60, 50 candidates each):
 |---|---|---|---|---|---|---|---|---|
 | dense | recursive | 1000 / 150 | 13 | 0.242 | 0.774 | 0.952 | 0.539 | 0.486 |
 | bm25 | recursive | 1000 / 150 | 13 | 0.742 | 1.000 | 1.000 | 0.844 | 0.882 |
-| hybrid | recursive | 1000 / 150 | 13 | 0.645 | 1.000 | 1.000 | 0.778 | 0.809 |
+| hybrid | recursive | 1000 / 150 | 13 | 0.613 | 1.000 | 1.000 | 0.763 | 0.787 |
 | dense | recursive | 300 / 50 | 43 | 0.210 | 0.548 | 0.726 | 0.425 | 0.398 |
 | dense | fixed | 300 / 50 | 41 | 0.274 | 0.565 | 0.742 | 0.434 | 0.403 |
 | dense | markdown | 300 / 50 | 46 | 0.274 | 0.581 | 0.742 | 0.468 | 0.451 |
 | bm25 | markdown | 300 / 50 | 46 | 0.581 | 0.839 | 0.903 | 0.722 | 0.756 |
-| hybrid | markdown | 300 / 50 | 46 | 0.371 | 0.726 | 0.823 | 0.587 | 0.587 |
+| hybrid | markdown | 300 / 50 | 46 | 0.371 | 0.726 | 0.823 | 0.586 | 0.586 |
 
 How to read it: on markdown 300/50, BM25 beats the hashing dense baseline by about 0.3 in
 Recall@1 and MRR, roughly ten queries' worth, so it is not noise even on 31 queries (one query

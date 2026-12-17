@@ -105,6 +105,9 @@ Recorded 2026-12-14 on Driftwood v2 (11 documents, 64 queries), appended to
 | hybrid | none | recursive 1000/150 | 0.391 | 0.664 | 0.773 | 0.875 | 0.591 | 0.562 |
 | hybrid | lexical_coverage | recursive 1000/150 | 0.492 | 0.773 | 0.789 | 0.891 | 0.656 | 0.652 |
 
+The hybrid markdown 300/50 row without a reranker was re-recorded on 2026-12-17 after a tie-order
+fix; see ADR 0011 for the current numbers.
+
 Recall@5 / MRR by query group, computed from the recorded per-query metrics:
 
 | Retriever | Reranker | Chunking | v1 queries (31) | `id-` (20) | `para-` (13) |

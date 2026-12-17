@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-16 (session 10)
+Last updated: 2026-12-17 (session 11)
 
 ## Objective
 
@@ -80,10 +80,15 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
-| 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0010; no Docker) |
+| 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0011, CI badge; no Docker) |
 
-Delivery schedule position: Week 2 (Core functionality, Dec 10–16). On track; hybrid retrieval
+Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
+(provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
+embedder and a model-backed reranker, both blocked on a model server here. CI now proves the suite on
+Linux and Python 3.12.
+
+Earlier (Week 2): On track; hybrid retrieval
 (Week 3) and experimentation (Week 4) are ahead of plan. As of 2026-12-11 the end-to-end path
 (ingest -> BM25 -> context -> chat model -> cited answer) exists in code; it has only run against a
 mocked server and the scripted double, so a live model run is the remaining Week 2 gap. Risk: pgvector needs Docker, which did not answer
@@ -91,6 +96,13 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Completed tasks
 
+- 2026-12-17: GitHub Actions CI (`ci.yml`: ruff, ruff format, mypy, pytest on Ubuntu, Python 3.12 and
+  3.14) and `.gitattributes` with `eol=lf`. Its first run failed the benchmark replay test: tied
+  scores were ordered by chunk id, which hashes the absolute source path, so results changed with the
+  checkout folder (reproduced locally from a copied benchmark). Ties are now ordered by
+  `ranking_key` (score, chunk text, start offset, id) in the in-memory store, BM25 and hybrid; four
+  recorded rows re-run and replaced, README tables updated, replay checked from a copied checkout;
+  ADR 0011.
 - 2026-12-03: tooling (hatchling, ruff, mypy strict, pytest with warnings as errors), settings,
   Document/Chunk models, loaders for txt/md/html/pdf with typed errors, normalization pipeline,
   directory ingest with per-file failures, three chunking strategies with exact offsets,
@@ -165,6 +177,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 ## Known bugs and limitations
 
+- Document and chunk ids hash the absolute source path, so ids (not rankings, see ADR 0011) differ
+  between machines and folders.
 - Answer evaluation scores citations, not wording: a false sentence citing the right passage scores
   full marks, and evidence the dataset does not list lowers citation precision. It has only scored
   scripted replies. The report has no corpus or dataset fingerprint, and a run that stops on provider
@@ -230,6 +244,11 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-17: `pytest` 633 passed locally (Windows, Python 3.14); `ruff check`, `ruff format --check`,
+`mypy src` (strict, 60 source files) clean; benchmark replay test also passes from a copy of the repo
+in another folder. CI on GitHub (Ubuntu, 3.12 and 3.14): see the Actions tab; result of the push with
+this fix is in the session log of ENGINEERING_ROADMAP.md.
 
 2026-12-16: `pytest` 631 passed; `ruff check`, `ruff format --check`, `mypy src` (strict, 60 source
 files) clean. No live model run (no model server or key on this PC).
@@ -297,6 +316,8 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   exit codes; no `/ingest` until there is a persistent store; unreachable provider = 503, bad
   provider answer = 502, details only in the log; questions and answers are never logged.
 
+- ADR 0011: score ties are ordered by chunk text, then offset, then id (`ranking_key`), never by id
+  alone, because ids hash the absolute path; recorded rows must replay in any folder.
 - ADR 0010: answers are scored by their citations against judged evidence, split by whether the
   evidence reached the model; undefined scores are None; no results row until a real model made it.
 
@@ -305,18 +326,20 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Recommended next tasks
 
-1. GitHub Actions CI (ruff, mypy, pytest) on Linux and Windows, so the test claims are verifiable.
-2. A model-backed reranker behind the `Reranker` protocol (a Jina / Cohere-style HTTP rerank
+1. A model-backed reranker behind the `Reranker` protocol (a Jina / Cohere-style HTTP rerank
    endpoint, mocked-transport tests), measured against the lexical baseline once a server exists.
-3. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
+2. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
    action); add corpus and dataset fingerprints to the answer report before recording the result.
-4. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
-5. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
+3. A Dockerfile for `serve`; building it needs Docker, which does not run on this PC at the moment.
+4. pgvector store implementing `VectorStore` once Docker runs (or pgvector is added to the native
    PostgreSQL 16), then ingestion over HTTP.
 
 ## Exact next step
 
-Add `.github/workflows/ci.yml`: on push and pull request, Python 3.12 and 3.14 on ubuntu-latest and
-3.14 on windows-latest, `pip install -e ".[dev]"`, then `ruff check .`, `ruff format --check .`,
-`mypy src` and `pytest`. Fix whatever only fails on Linux or 3.12 (the suite has only ever run on
-Windows with 3.14). Then start the model-backed reranker.
+Add `reranking/http.py`: an `HTTPReranker` for Jina / Cohere-style `POST /rerank` endpoints
+(`query`, `documents`, `top_n` in; `results[{index, relevance_score}]` out), settings under
+`RAG_RERANKING__*` (base URL, model, optional key, timeout, retries), typed provider errors as in
+`embeddings/openai_compatible.py`, ties kept in first-stage order, and `--reranker http` on `evaluate`
+and `ask`. Test it with `httpx.MockTransport` only, and record no results row until a real reranker
+has produced it. CI runs on Ubuntu only; Windows is the development machine, where every session
+runs the suite.

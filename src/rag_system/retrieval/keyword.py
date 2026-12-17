@@ -22,7 +22,7 @@ from collections import Counter
 from collections.abc import Sequence
 
 from rag_system.models import Chunk
-from rag_system.storage.base import MetadataFilter, SearchHit, matches
+from rag_system.storage.base import MetadataFilter, SearchHit, matches, ranking_key
 
 _TERM = re.compile(r"[^\W_]+")
 
@@ -109,7 +109,7 @@ class BM25Retriever:
             SearchHit(self._chunks[chunk_id], math.fsum(parts))
             for chunk_id, parts in contributions.items()
         ]
-        hits.sort(key=lambda hit: (-hit.score, hit.chunk.id))
+        hits.sort(key=ranking_key)
         return hits[:k]
 
     def _remove(self, chunk_id: str) -> None:

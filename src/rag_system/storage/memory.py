@@ -11,7 +11,13 @@ from collections.abc import Sequence
 
 from rag_system.embeddings.base import Vector
 from rag_system.models import Chunk
-from rag_system.storage.base import EmbeddingMismatchError, MetadataFilter, SearchHit, matches
+from rag_system.storage.base import (
+    EmbeddingMismatchError,
+    MetadataFilter,
+    SearchHit,
+    matches,
+    ranking_key,
+)
 
 
 class InMemoryVectorStore:
@@ -63,7 +69,7 @@ class InMemoryVectorStore:
             for chunk, vector in self._entries.values()
             if matches(chunk, where)
         ]
-        hits.sort(key=lambda hit: (-hit.score, hit.chunk.id))
+        hits.sort(key=ranking_key)
         return hits[:k]
 
     def _normalize(self, vector: Vector) -> Vector:
