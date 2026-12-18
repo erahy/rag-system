@@ -70,12 +70,16 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   returning each hit with its new score and its first-stage rank and score) and
   `RerankingRetriever(retriever, reranker, candidate_depth=20)`, which takes the top
   `max(k, candidate_depth)` hits from any retriever, reranks them and returns `k`; it is itself a
-  `Retriever`, so evaluation and `ask` use it unchanged. The one reranker so far,
+  `Retriever`, so evaluation and `ask` use it unchanged. Two rerankers exist.
   `LexicalCoverageReranker` (`lexical_coverage`), is a deterministic lexical baseline: the share
   of the query's distinct terms a chunk contains, with exact identifier matches (`E1042`,
   `--max-jobs`, `wal_autocheckpoint`) weighted double and ties left in first-stage order. It is
-  not a neural or cross-encoder model; it is the floor a model-backed reranker has to beat. See
-  `docs/adr/0008-reranking.md`.
+  not a neural or cross-encoder model; it is the floor a model-backed reranker has to beat.
+  `HttpReranker` (`http`) sends the query and the candidates to a rerank server
+  (`POST {base_url}/rerank`, the request shape documented by Jina, Cohere, vLLM and llama.cpp) with
+  retries and typed errors. **It has only been tested against mocked and scripted servers**: no
+  reranking model has run, so the benchmark has no row for it. See `docs/adr/0008-reranking.md` and
+  `docs/adr/0014-http-reranker.md`.
 - **Retrieval evaluation** (`rag_system.evaluation`): Recall@k, Precision@k, MRR and graded
   nDCG@k, plus a JSONL dataset format and `evaluate_retrieval(retriever, dataset)`, which
   returns per-query metrics (with found and missed evidence) and means. Queries are judged by
@@ -112,7 +116,7 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 - **CLI**: `python -m rag_system ingest <path>` prints document and chunk counts and
   any failures; `python -m rag_system evaluate <corpus> <dataset>` runs one experiment and
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
-  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` with
+  `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` or `http` with
   `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
   (BM25 by default, same retriever and reranker options); `python -m rag_system evaluate-answers
@@ -128,8 +132,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 ## Planned (not implemented yet)
 
 An approximate HNSW index for the pgvector store (measured against exact search), a connection
-pool for `serve`, pgvector for `evaluate`, document-level metadata filters, a model-backed
-reranker (measured against the recorded lexical baseline), judged groundedness and relevance of
+pool for `serve`, pgvector for `evaluate`, document-level metadata filters, a recorded run of a
+reranking model (measured against the lexical baseline), judged groundedness and relevance of
 answers, streaming and token-aware context budgets for generation, ingestion over HTTP and Docker
 packaging.
 
@@ -180,9 +184,14 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_GENERATION__TEMPERATURE` | `0` | Sampling temperature (0 to 2) |
 | `RAG_GENERATION__CONTEXT_CHAR_BUDGET` | `6000` | Characters of numbered passages sent per question |
 | `RAG_GENERATION__TOP_K` | `5` | Chunks retrieved per question (1 to 50) |
-| `RAG_RERANKING__PROVIDER` | `lexical_coverage` | Reranker used when a command passes `--reranker` (lexical baseline, not a model) |
+| `RAG_RERANKING__PROVIDER` | `lexical_coverage` | `lexical_coverage` (baseline, not a model) or `http`; the commands' `--reranker` option overrides it |
 | `RAG_RERANKING__CANDIDATE_DEPTH` | `20` | Candidates taken from the retriever and reranked (> 0) |
 | `RAG_RERANKING__IDENTIFIER_WEIGHT` | `2` | `lexical_coverage`: weight of an exact identifier match; a plain term weighs 1 |
+| `RAG_RERANKING__HTTP__MODEL` | unset | `http`: model name sent to the rerank server; required for `--reranker http` |
+| `RAG_RERANKING__HTTP__BASE_URL` | `http://localhost:8080/v1` | `http`: API base URL (`/rerank` is appended); the question and every candidate's text are sent there |
+| `RAG_RERANKING__HTTP__API_KEY` | unset | `http`: bearer token; leave unset for local servers |
+| `RAG_RERANKING__HTTP__TIMEOUT` | `30` | `http`: request timeout in seconds |
+| `RAG_RERANKING__HTTP__MAX_RETRIES` | `2` | `http`: retries on 429, 5xx and network errors (0 to 10) |
 | `RAG_STORAGE__BACKEND` | `memory` | `memory` (embed the corpus in every process) or `pgvector` (read the collection `index` filled) |
 | `RAG_STORAGE__DATABASE_URL` | unset | PostgreSQL connection string; required for `pgvector`, kept secret (it holds a password) |
 | `RAG_STORAGE__COLLECTION` | `default` | Collection name (`[a-z][a-z0-9_]*`, at most 40 characters): one per corpus, embedding model and chunking |
@@ -294,8 +303,8 @@ chunker) or on `document_id`. Every error has the same shape:
 | Status | `type` |
 | --- | --- |
 | 422 | `invalid_request` (`fields` names the invalid fields) |
-| 502 | `chat_model_error`, `embedding_error`: the provider answered, but not usably |
-| 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable`, `vector_store_unavailable` |
+| 502 | `chat_model_error`, `embedding_error`, `reranker_error`: the provider answered, but not usably |
+| 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable`, `reranker_unavailable`, `vector_store_unavailable` |
 | 500 | `internal_error`; the traceback is in the log under the same request id |
 
 Each request is logged to stderr as one JSON line with its `X-Request-ID` (the caller's, or a new
@@ -509,7 +518,8 @@ src/rag_system/
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
   storage/         VectorStore protocol, exact in-memory store, pgvector store, build_store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
-  reranking/       Reranker protocol, lexical-coverage baseline, RerankingRetriever, factory
+  reranking/       Reranker protocol, lexical-coverage baseline, HTTP rerank client,
+                   RerankingRetriever, factory
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records,
                    answer scoring
   generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
@@ -535,5 +545,6 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging,
 `docs/adr/0010-answer-evaluation.md` for answer evaluation,
 `docs/adr/0011-machine-independent-tie-order.md` for the tie order,
-`docs/adr/0012-pgvector-store.md` for the pgvector store and
-`docs/adr/0013-persistent-index.md` for indexing a corpus into it once.
+`docs/adr/0012-pgvector-store.md` for the pgvector store,
+`docs/adr/0013-persistent-index.md` for indexing a corpus into it once and
+`docs/adr/0014-http-reranker.md` for the model-backed reranker.

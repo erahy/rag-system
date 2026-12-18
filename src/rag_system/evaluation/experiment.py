@@ -159,7 +159,9 @@ def run_experiment(
 
     Raises:
         ExperimentError: the corpus is not a directory, a file failed to load, or it is empty.
-        ValueError: the retrieval method needs an embedder and none was given.
+        ValueError: the retrieval method needs an embedder and none was given, or the http
+            reranker has no model name.
+        RerankingError: a model-backed reranker failed; nothing is recorded.
     """
     retrieval = retrieval or RetrievalSettings()
     if retrieval.uses_embeddings and embedder is None:
@@ -176,7 +178,11 @@ def run_experiment(
     chunker = build_chunker(chunking)
     chunks = [chunk for document in ingested.documents for chunk in chunker.chunk(document)]
     retriever = build_retriever(retrieval, embedder, chunks, reranking)
-    report = evaluate_retrieval(retriever, dataset, k_values=k_values)
+    try:
+        report = evaluate_retrieval(retriever, dataset, k_values=k_values)
+    finally:
+        if isinstance(retriever, RerankingRetriever):
+            retriever.close()
     embedding = (
         EmbeddingDescription(model_name=embedder.model_name, dimensions=embedder.dimensions)
         if embedder is not None and retrieval.uses_embeddings

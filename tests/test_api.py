@@ -33,6 +33,7 @@ from rag_system.generation import (
     ScriptedChatModel,
 )
 from rag_system.observability import request_id_var
+from rag_system.reranking import RerankingError, RerankProviderError, RerankResponseError
 from rag_system.storage.base import MetadataFilter, SearchHit, StorageUnavailableError
 
 CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
@@ -282,6 +283,24 @@ class _FailingRetriever:
 )
 def test_query_embedding_failures(
     index: CorpusIndex, error: EmbeddingError, status: int, error_type: str
+) -> None:
+    broken = replace(index, retriever=_FailingRetriever(error))
+    response = TestClient(create_app(broken)).post("/search", json={"query": "x"})
+    assert response.status_code == status
+    assert response.json()["error"]["type"] == error_type
+    assert "secret-host" not in response.text
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "error_type"),
+    [
+        (RerankProviderError("http://secret-host refused"), 503, "reranker_unavailable"),
+        (RerankProviderError("secret-host 401", status_code=401), 502, "reranker_error"),
+        (RerankResponseError("secret-host"), 502, "reranker_error"),
+    ],
+)
+def test_reranking_failures(
+    index: CorpusIndex, error: RerankingError, status: int, error_type: str
 ) -> None:
     broken = replace(index, retriever=_FailingRetriever(error))
     response = TestClient(create_app(broken)).post("/search", json={"query": "x"})

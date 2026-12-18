@@ -72,6 +72,8 @@ from rag_system.generation import (
 )
 from rag_system.ingestion import ingest_path
 from rag_system.observability import configure_json_logging
+from rag_system.reranking import RerankingError
+from rag_system.retrieval import Retriever
 from rag_system.storage import (
     ChunkingMismatchError,
     EmbeddingMismatchError,
@@ -228,7 +230,8 @@ def _add_retrieval_options(command: argparse.ArgumentParser, *, default: Retriev
         "--reranker",
         choices=[provider.value for provider in RerankerProvider],
         help="Rerank the retrieved candidates (default: no reranking). lexical_coverage is a "
-        "deterministic term-matching baseline, not a trained model.",
+        "deterministic term-matching baseline, not a trained model; http asks the rerank server "
+        "set by RAG_RERANKING__HTTP__*.",
     )
     command.add_argument(
         "--rerank-depth",
@@ -273,14 +276,23 @@ def _retrieval_settings(args: argparse.Namespace) -> RetrievalSettings:
 
 
 def _reranking_settings(args: argparse.Namespace) -> RerankingSettings | None:
-    """``None`` unless ``--reranker`` was given; other parameters come from RAG_RERANKING__*."""
+    """``None`` unless ``--reranker`` was given; other parameters come from RAG_RERANKING__*.
+
+    Raises:
+        ValueError: a value is invalid (pydantic's ``ValidationError`` is one), or the ``http``
+            reranker has no model name.
+    """
     if args.reranker is None:
         return None
-    values = Settings().reranking.model_dump()
+    # Not model_dump(): it leaves out the rerank server group.
+    values = dict(Settings().reranking)
     values["provider"] = args.reranker
     if args.rerank_depth is not None:
         values["candidate_depth"] = args.rerank_depth
-    return RerankingSettings.model_validate(values)
+    settings = RerankingSettings.model_validate(values)
+    if settings.provider is RerankerProvider.HTTP and settings.http.model is None:
+        raise ValueError("--reranker http needs RAG_RERANKING__HTTP__MODEL")
+    return settings
 
 
 def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -329,7 +341,7 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         retrieval = _retrieval_settings(args)
         reranking = _reranking_settings(args)
         settings = Settings()
-    except ValidationError as exc:
+    except ValueError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
         return EXIT_USAGE
     embedding_settings = settings.embeddings
@@ -364,6 +376,9 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return EXIT_USAGE
     except EmbeddingError as exc:
         print(f"error: embedding failed: {exc}", file=err)
+        return EXIT_FAILURES
+    except RerankingError as exc:
+        print(f"error: reranking failed: {exc}", file=err)
         return EXIT_FAILURES
     finally:
         _close(embedder)
@@ -426,7 +441,7 @@ def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | in
         reranking = _reranking_settings(args)
         generation = _generation_settings(args)
         settings = Settings()
-    except ValidationError as exc:
+    except ValueError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
         return EXIT_USAGE
     corpus: Path = args.corpus
@@ -458,7 +473,9 @@ def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | in
     return _Answering(index, chat_model, generation, embedder, store)
 
 
-def _report_answering_error(error: GenerationError | EmbeddingError, err: TextIO) -> int:
+def _report_answering_error(
+    error: GenerationError | EmbeddingError | RerankingError, err: TextIO
+) -> int:
     """Print a one-line message and return the exit code."""
     if isinstance(error, ChatProviderError) and error.status_code is None:
         print(
@@ -471,6 +488,8 @@ def _report_answering_error(error: GenerationError | EmbeddingError, err: TextIO
         problem = "chat model request failed"
     elif isinstance(error, GenerationError):
         problem = "generation failed"
+    elif isinstance(error, RerankingError):
+        problem = "reranking failed"
     else:
         problem = "embedding failed"
     print(f"error: {problem}: {error}", file=err)
@@ -493,12 +512,12 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             ready.generation,
             source_root=args.corpus,
         )
-    except (GenerationError, EmbeddingError) as exc:
+    except (GenerationError, EmbeddingError, RerankingError) as exc:
         return _report_answering_error(exc, err)
     except StorageError as exc:
         return _report_storage_error(exc, args.corpus, err)
     finally:
-        _close(ready.chat_model, ready.embedder, ready.store)
+        _close(ready.chat_model, ready.embedder, ready.store, ready.index.retriever)
 
     _print_answer(answer, out)
     return EXIT_OK
@@ -526,12 +545,12 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
             ready.generation,
             source_root=args.corpus,
         )
-    except (GenerationError, EmbeddingError) as exc:
+    except (GenerationError, EmbeddingError, RerankingError) as exc:
         return _report_answering_error(exc, err)
     except StorageError as exc:
         return _report_storage_error(exc, args.corpus, err)
     finally:
-        _close(ready.chat_model, ready.embedder, ready.store)
+        _close(ready.chat_model, ready.embedder, ready.store, ready.index.retriever)
 
     _print_answer_report(report, out)
     if output is not None:
@@ -714,7 +733,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         retrieval = _retrieval_settings(args)
         reranking = _reranking_settings(args)
         settings = Settings()
-    except ValidationError as exc:
+    except ValueError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
         return EXIT_USAGE
     corpus: Path = args.corpus
@@ -726,6 +745,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     embedder = build_embedder(settings.embeddings) if retrieval.uses_embeddings else None
     chat_model = build_chat_model(generation) if generation.model is not None else None
     store: VectorStore | None = None
+    retriever: Retriever | None = None
     try:
         opened = _open_store(settings.storage, embedder, chunking, err)
         if isinstance(opened, int):
@@ -734,6 +754,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         index = _load_index(corpus, chunking, retrieval, embedder, reranking, store, err)
         if not isinstance(index, CorpusIndex):
             return EXIT_USAGE if index is None else index
+        retriever = index.retriever
         if chat_model is None:
             print("warning: RAG_GENERATION__MODEL is not set; /ask will answer 503", file=err)
         stored = f", vectors from collection {settings.storage.collection}" if store else ""
@@ -751,7 +772,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"error: embedding failed: {exc}", file=err)
         return EXIT_FAILURES
     finally:
-        _close(chat_model, embedder, store)
+        _close(chat_model, embedder, store, retriever)
     return EXIT_OK
 
 

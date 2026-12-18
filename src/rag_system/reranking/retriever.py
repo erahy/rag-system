@@ -26,6 +26,12 @@ class RerankingRetriever:
     def name(self) -> str:
         return f"rerank:{self._reranker.name},depth={self._candidate_depth}[{self._retriever.name}]"
 
+    def close(self) -> None:
+        """Close the reranker's connections, if it holds any."""
+        close = getattr(self._reranker, "close", None)
+        if callable(close):
+            close()
+
     def retrieve(self, query: str, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
         """The ``k`` best candidates after reranking, best first, with the reranker's scores.
 

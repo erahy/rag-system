@@ -97,34 +97,6 @@ class RetrievalSettings(BaseModel):
         return self.method is not RetrievalMethod.BM25
 
 
-class RerankerProvider(StrEnum):
-    LEXICAL_COVERAGE = "lexical_coverage"
-
-
-class RerankingSettings(BaseModel):
-    """Second-stage reranking of retrieved candidates (``RAG_RERANKING__*``).
-
-    Reranking is off unless a command asks for it (``--reranker``); this group holds the
-    parameters used when it is on. The only provider is a lexical baseline, not a trained model.
-    """
-
-    model_config = ConfigDict(frozen=True, extra="forbid")
-
-    provider: RerankerProvider = RerankerProvider.LEXICAL_COVERAGE
-    candidate_depth: int = Field(
-        default=20,
-        gt=0,
-        description="Candidates taken from the first-stage retriever and reranked (at least k).",
-    )
-    identifier_weight: float = Field(
-        default=2.0,
-        ge=0,
-        allow_inf_nan=False,
-        description="lexical_coverage: weight of an exact identifier match; a plain query term "
-        "weighs 1.",
-    )
-
-
 def _check_http_url(value: str) -> str:
     value = value.strip().rstrip("/")
     if not value.startswith(("http://", "https://")):
@@ -142,6 +114,70 @@ def _blank_secret_to_none(value: SecretStr | None) -> SecretStr | None:
     if value is None or not value.get_secret_value().strip():
         return None
     return value
+
+
+class RerankerProvider(StrEnum):
+    LEXICAL_COVERAGE = "lexical_coverage"
+    HTTP = "http"
+
+
+class RerankServerSettings(BaseModel):
+    """The rerank server of the ``http`` provider (``RAG_RERANKING__HTTP__*``).
+
+    The default address is a local server, so passages only leave the machine when ``base_url``
+    is set to a hosted service.
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    model: str | None = Field(default=None, description="Reranking model name sent to the server.")
+    base_url: str = Field(
+        default="http://localhost:8080/v1",
+        description="API base URL; requests go to {base_url}/rerank.",
+    )
+    api_key: SecretStr | None = Field(
+        default=None, description="Bearer token; leave unset for local servers that need none."
+    )
+    timeout: float = Field(default=30.0, gt=0, description="HTTP timeout in seconds.")
+    max_retries: int = Field(
+        default=2, ge=0, le=10, description="Retries after the first attempt on 429/5xx/network."
+    )
+
+    _http_url = field_validator("base_url")(_check_http_url)
+    _blank_model_is_unset = field_validator("model")(_blank_to_none)
+    _blank_api_key_is_unset = field_validator("api_key")(_blank_secret_to_none)
+
+
+class RerankingSettings(BaseModel):
+    """Second-stage reranking of retrieved candidates (``RAG_RERANKING__*``).
+
+    Reranking is off unless a command asks for it (``--reranker``); this group holds the
+    parameters used when it is on. ``lexical_coverage`` is a term-matching baseline, not a
+    trained model; ``http`` asks the model server described by the ``http`` group, whose model
+    name may stay unset until then (:func:`~rag_system.reranking.build_reranker` requires it).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    provider: RerankerProvider = RerankerProvider.LEXICAL_COVERAGE
+    candidate_depth: int = Field(
+        default=20,
+        gt=0,
+        description="Candidates taken from the first-stage retriever and reranked (at least k).",
+    )
+    identifier_weight: float = Field(
+        default=2.0,
+        ge=0,
+        allow_inf_nan=False,
+        description="lexical_coverage: weight of an exact identifier match; a plain query term "
+        "weighs 1.",
+    )
+    http: RerankServerSettings = Field(
+        default=RerankServerSettings(),
+        exclude=True,
+        description="Left out of dumps, so an experiment record never holds a server address; "
+        "the model name is in the record's retriever name.",
+    )
 
 
 class EmbeddingProvider(StrEnum):

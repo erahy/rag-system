@@ -24,7 +24,7 @@ from typing import Self
 import httpx
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, ValidationError
 
-from rag_system._http import backoff_delay, error_detail, is_retryable, retry_after
+from rag_system._http import RetryingPost
 from rag_system.generation.base import ChatMessage
 from rag_system.generation.errors import ChatProviderError, ChatResponseError
 
@@ -78,14 +78,22 @@ class OpenAICompatibleChatModel:
         self._model = model
         self._api_key = api_key
         self._temperature = temperature
-        self._max_retries = max_retries
-        self._backoff = backoff
-        self._sleep = sleep
         headers = {"Accept": "application/json"}
         if api_key is not None:
             headers["Authorization"] = f"Bearer {api_key.get_secret_value()}"
         self._url = f"{base_url.rstrip('/')}/chat/completions"
         self._client = httpx.Client(headers=headers, timeout=timeout, transport=transport)
+        self._post = RetryingPost(
+            client=self._client,
+            url=self._url,
+            max_retries=max_retries,
+            backoff=backoff,
+            sleep=sleep,
+            error=ChatProviderError,
+            logger=logger,
+            label=f"chat request to model {model}",
+            api_key=api_key,
+        )
 
     @property
     def model_name(self) -> str:
@@ -108,7 +116,7 @@ class OpenAICompatibleChatModel:
             "temperature": self._temperature,
             "stream": False,
         }
-        return self._parse(self._post_with_retries(payload))
+        return self._parse(self._post(payload))
 
     def close(self) -> None:
         self._client.close()
@@ -123,43 +131,6 @@ class OpenAICompatibleChatModel:
         traceback: TracebackType | None,
     ) -> None:
         self.close()
-
-    def _post_with_retries(self, payload: dict[str, object]) -> httpx.Response:
-        attempt = 0
-        while True:
-            try:
-                response = self._client.post(self._url, json=payload)
-            except httpx.TransportError as exc:
-                if attempt >= self._max_retries:
-                    raise ChatProviderError(
-                        f"request to {self._url} failed after {attempt + 1} attempt(s): "
-                        f"{type(exc).__name__}: {exc}"
-                    ) from exc
-                self._wait(attempt, None, type(exc).__name__)
-                attempt += 1
-                continue
-            if response.is_success:
-                return response
-            if not is_retryable(response.status_code) or attempt >= self._max_retries:
-                raise ChatProviderError(
-                    f"{self._url} returned HTTP {response.status_code} after {attempt + 1} "
-                    f"attempt(s): {error_detail(response, self._api_key)}",
-                    status_code=response.status_code,
-                )
-            self._wait(attempt, retry_after(response), f"HTTP {response.status_code}")
-            attempt += 1
-
-    def _wait(self, attempt: int, server_delay: float | None, reason: str) -> None:
-        delay = backoff_delay(attempt, self._backoff, server_delay)
-        logger.warning(
-            "chat request to model %s failed (%s); retry %d/%d in %.2fs",
-            self._model,
-            reason,
-            attempt + 1,
-            self._max_retries,
-            delay,
-        )
-        self._sleep(delay)
 
     def _parse(self, response: httpx.Response) -> str:
         try:

@@ -193,6 +193,23 @@ class TestRerankingSettings:
         settings = Settings(_env_file=None).reranking
         assert (settings.candidate_depth, settings.identifier_weight) == (40, 0.0)
 
+    def test_the_rerank_server_is_read_from_the_environment_but_never_dumped(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("RAG_RERANKING__PROVIDER", "http")
+        monkeypatch.setenv("RAG_RERANKING__HTTP__MODEL", " rerank-model ")
+        monkeypatch.setenv("RAG_RERANKING__HTTP__BASE_URL", "http://rerank.test/v1/")
+        monkeypatch.setenv("RAG_RERANKING__HTTP__API_KEY", "")
+        settings = Settings(_env_file=None).reranking
+        assert settings.provider is RerankerProvider.HTTP
+        assert (settings.http.model, settings.http.api_key) == ("rerank-model", None)
+        assert settings.http.base_url == "http://rerank.test/v1"
+        assert settings.model_dump(mode="json") == {
+            "provider": "http",
+            "candidate_depth": 20,
+            "identifier_weight": 2.0,
+        }
+
     @pytest.mark.parametrize(
         ("values", "message"),
         [
@@ -200,6 +217,8 @@ class TestRerankingSettings:
             ({"identifier_weight": -1}, "greater than or equal to 0"),
             ({"identifier_weight": float("inf")}, "finite"),
             ({"provider": "cross_encoder"}, "lexical_coverage"),
+            ({"http": {"base_url": "localhost:8080"}}, "must start with http"),
+            ({"http": {"max_retries": 11}}, "less than or equal to 10"),
             ({"model": "some-model"}, "Extra inputs are not permitted"),
         ],
     )

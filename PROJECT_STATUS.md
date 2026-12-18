@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-18 (session 13)
+Last updated: 2026-12-18 (session 14)
 
 ## Objective
 
@@ -35,8 +35,9 @@ src/rag_system/
                    HybridRetriever (reciprocal rank fusion over 2+ retrievers)
   reranking/       Reranker protocol (rerank(query, hits, top_k) -> RerankedHit with the first-stage
                    rank and score kept), LexicalCoverageReranker (deterministic term / identifier
-                   coverage baseline, not a model), RerankingRetriever (any Retriever + Reranker,
-                   itself a Retriever), build_reranker
+                   coverage baseline, not a model), HttpReranker (POST {base_url}/rerank, retries,
+                   typed errors), RerankingRetriever (any Retriever + Reranker, itself a Retriever),
+                   build_reranker
   evaluation/      metrics (Recall@k, Precision@k, MRR, graded nDCG@k), JSONL datasets judged
                    by evidence passages, evaluate_retrieval -> RetrievalReport, experiment.py
                    (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
@@ -49,7 +50,7 @@ src/rag_system/
                    character budget, dropped passages listed), prompt with an explicit
                    insufficient-context reply, parse_citations ([n] -> chunk id + exact offsets,
                    invalid markers reported), generate_answer -> Answer, build_chat_model
-  _http.py         retry helpers shared by the embedding and chat clients
+  _http.py         RetryingPost and helpers shared by the embedding, chat and rerank clients
   corpus_index.py  build_corpus_index -> CorpusIndex (documents, retriever, skipped files), shared by
                    `ask` and `serve`; reuses a stored collection after checking its chunk ids;
                    index_corpus (embed missing chunks, skip stored ones, remove stale ones)
@@ -63,8 +64,6 @@ src/rag_system/
                    | index <corpus> [chunking options] (pgvector backend only)
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
-
-Planned modules (not built): model-backed reranker (`reranking/http.py`).
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
 `doc.text[chunk.start:chunk.end] == chunk.text`; citations will be built on these offsets.
@@ -80,17 +79,18 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 5 | Vector storage | Done (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012; selectable with `RAG_STORAGE__*` for `ask`, `evaluate-answers` and `serve`, filled once by `index`, ADR 0013); no ANN index, `evaluate` stays in memory |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
-| 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; no model-backed reranker) |
+| 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; HTTP client for rerank servers, ADR 0014, tested with scripted servers only; no reranking model has run) |
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, not yet run on a real model; no judged groundedness or relevance) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0013, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0014, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
-embedder and a model-backed reranker, both blocked on a model server here. CI now proves the suite on
+embedder and a reranking model to run against the recorded rows; the clients for both exist, the
+runs are blocked on a model server here. CI now proves the suite on
 Linux and Python 3.12.
 
 Earlier (Week 2): On track; hybrid retrieval
@@ -190,9 +190,16 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   end the run; `ask` and `evaluate-answers` share their setup and error reporting in `cli.py`.
   22 new tests, ADR 0010.
 
+- 2026-12-18: `HttpReranker` (`reranking/http.py`, `--reranker http`, `RAG_RERANKING__HTTP__*`):
+  one request per query with every candidate, each must be scored exactly once, ties keep the
+  first-stage order; `RerankProviderError` / `RerankResponseError` handled by the CLI (exit 1) and
+  the API (503 `reranker_unavailable`, 502 `reranker_error`); server settings never written to
+  experiment records. The retry loop that the embedding and chat clients each had is now one
+  `RetryingPost` in `_http.py`. ADR 0014.
+
 ## Remaining tasks
 
-- A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
+- A recorded run of a reranking model against the lexical baseline (needs a rerank server).
 - An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
   `evaluate`; a way to drop or rebuild a collection from the CLI; document-level metadata filters.
 - Judged groundedness and relevance of answers (needs a judge model); corpus and dataset
@@ -215,7 +222,11 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   the chat model takes; `/health` does not check the chat server; `/ask` has never had a live model
   behind it. JSON logs are used by `serve` only, the other commands keep plain text.
 
-- The only reranker is a lexical baseline and it is not a general improvement. Driftwood v2,
+- `HttpReranker` has never talked to a real rerank server; the request shape follows the public
+  documentation of Jina, Cohere, vLLM and llama.cpp. Hugging Face TEI uses another shape and is not
+  supported. All candidates go in one request, with no token limit check. `ask` and `serve` fail
+  when the rerank server does; they do not fall back to the first-stage order.
+- The only reranker that has been measured is a lexical baseline and it is not a general improvement. Driftwood v2,
   BM25 markdown 300/50: MRR 0.630 -> 0.660 and R@1 0.477 -> 0.531, but R@5 0.750 -> 0.727;
   recursive 1000/150: MRR 0.671 -> 0.686, R@5 0.828 -> 0.805. It helps identifier queries (`id-`
   MRR about 0.77 -> 0.90) and hurts the natural-language v1 queries, because coverage has no idf
@@ -275,6 +286,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-18 (session 14): `pytest` 730 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 704
+passed and 26 skipped without it; ruff, ruff format, mypy (64 source files) clean. The reranker ran
+against mocked and localhost servers only, never a reranking model.
 
 2026-12-18 (session 13): the persistent-index change (written in the 2026-12-17 evening session,
 which ended before committing; reviewed, re-checked and committed on 2026-12-18) with one README
@@ -357,6 +372,9 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
   a reranked row is compared with the row that has equal `retrieval` and `chunking`; the identifier
   rule was fixed before the runs and is not the benchmark's own `id-` pattern.
 
+- ADR 0014: every candidate must be scored once or the call fails; no silent fallback to the first
+  stage; the server group is excluded from settings dumps and the record keeps the model's name.
+
 - ADR 0009: the app factory takes a finished index and `serve` builds it, so startup problems are
   exit codes; no `/ingest` until there is a persistent store; unreachable provider = 503, bad
   provider answer = 502, details only in the log; questions and answers are never logged.
@@ -378,20 +396,20 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Recommended next tasks
 
-1. A model-backed reranker behind the `Reranker` protocol (a Jina / Cohere-style HTTP rerank
-   endpoint, mocked-transport tests), measured against the lexical baseline once a server exists.
+1. A Dockerfile for `serve` (Docker runs on this PC when the user has Docker Desktop open).
 2. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
    action); add corpus and dataset fingerprints to the answer report before recording the result.
-3. A Dockerfile for `serve` (Docker runs on this PC since 2026-12-17, when the user starts it).
+3. Recorded rows for a reranking model (`--reranker http`) and a semantic embedder, compared with
+   the lexical rows, once a server for them runs here.
 4. An HNSW index measured against exact search on a pgvector collection, then ingestion over HTTP
    into the persistent store (`index` logic behind an endpoint).
 
 ## Exact next step
 
-A model-backed reranker behind the `Reranker` protocol: `reranking/http.py`, a client for a
-Jina / Cohere-style HTTP rerank endpoint (`POST {base_url}/rerank` with query and documents,
-scores by index), using the `_http.py` retry helpers, typed provider errors (unreachable vs bad
-response, key never logged), a `RerankerProvider` value and settings in `RAG_RERANKING__*`, and
-`--reranker http` on `evaluate`, `ask` and `serve`. Test with `httpx.MockTransport` only (no rerank
-server on this PC); record no benchmark row until a real server has run. CI runs on Ubuntu only;
-Windows is the development machine, where every session runs the suite.
+Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
+dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on
+`0.0.0.0:8000`, with a health check on `GET /health`, and a `.dockerignore`. Add a CI job that builds
+the image, starts it, waits for it to be healthy and checks one `/search` response. Document a
+mounted corpus folder and the fact that the API has no authentication (publish the port on
+127.0.0.1 only). agent-orchestrator's `Dockerfile` and CI job are the pattern. CI runs on Ubuntu
+only; Windows is the development machine, where every session runs the suite.
