@@ -33,7 +33,7 @@ from rag_system.generation import (
     ScriptedChatModel,
 )
 from rag_system.observability import request_id_var
-from rag_system.storage.base import MetadataFilter, SearchHit
+from rag_system.storage.base import MetadataFilter, SearchHit, StorageUnavailableError
 
 CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
 QUESTION = "What happens to a job when its worker process dies mid-task?"
@@ -287,6 +287,15 @@ def test_query_embedding_failures(
     response = TestClient(create_app(broken)).post("/search", json={"query": "x"})
     assert response.status_code == status
     assert response.json()["error"]["type"] == error_type
+    assert "secret-host" not in response.text
+
+
+def test_unreachable_vector_store_is_503_without_details(index: CorpusIndex) -> None:
+    error = StorageUnavailableError("connection to secret-host:5442 lost")
+    broken = replace(index, retriever=_FailingRetriever(error))
+    response = TestClient(create_app(broken)).post("/search", json={"query": "x"})
+    assert response.status_code == 503
+    assert response.json()["error"]["type"] == "vector_store_unavailable"
     assert "secret-host" not in response.text
 
 

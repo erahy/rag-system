@@ -3,8 +3,9 @@
 Nested groups use ``__`` as the delimiter, for example ``RAG_CHUNKING__CHUNK_SIZE=800``.
 """
 
+import re
 from enum import StrEnum
-from typing import Self
+from typing import Final, Self
 
 from pydantic import BaseModel, ConfigDict, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -223,6 +224,60 @@ class GenerationSettings(BaseModel):
     _blank_api_key_is_unset = field_validator("api_key")(_blank_secret_to_none)
 
 
+COLLECTION_NAME: Final = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+"""Valid vector-store collection names; a name becomes part of a table name."""
+
+
+def check_collection_name(value: str) -> str:
+    """Return ``value`` if it is a valid collection name, else raise ``ValueError``."""
+    if not COLLECTION_NAME.match(value):
+        raise ValueError(
+            f"invalid collection name {value!r}: lowercase letters, digits and '_', "
+            "starting with a letter, at most 40 characters"
+        )
+    return value
+
+
+class StorageBackend(StrEnum):
+    MEMORY = "memory"
+    PGVECTOR = "pgvector"
+
+
+class StorageSettings(BaseModel):
+    """Where dense retrieval keeps its vectors (``RAG_STORAGE__*``).
+
+    ``memory`` embeds the corpus in every process. ``pgvector`` reads a collection that the
+    ``index`` command filled once; it needs ``database_url`` (a PostgreSQL connection string, kept
+    secret because it usually holds a password). ``evaluate`` always uses the exact in-memory
+    store, whatever is set here (ADR 0012).
+    """
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    backend: StorageBackend = StorageBackend.MEMORY
+    database_url: SecretStr | None = Field(
+        default=None,
+        description="PostgreSQL connection string (postgresql://user:password@host:port/db); "
+        "required for the pgvector backend.",
+    )
+    collection: str = Field(
+        default="default",
+        description="Collection (one table) that holds the corpus vectors; one per corpus, "
+        "embedding model and chunking.",
+    )
+
+    _blank_database_url_is_unset = field_validator("database_url")(_blank_secret_to_none)
+    _valid_collection = field_validator("collection")(check_collection_name)
+
+    @model_validator(mode="after")
+    def _pgvector_needs_database_url(self) -> Self:
+        if self.backend is StorageBackend.PGVECTOR and self.database_url is None:
+            raise ValueError(
+                "database_url is required for the pgvector backend (set RAG_STORAGE__DATABASE_URL)"
+            )
+        return self
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="RAG_",
@@ -237,3 +292,4 @@ class Settings(BaseSettings):
     embeddings: EmbeddingSettings = EmbeddingSettings()
     generation: GenerationSettings = GenerationSettings()
     reranking: RerankingSettings = RerankingSettings()
+    storage: StorageSettings = StorageSettings()

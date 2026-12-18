@@ -7,7 +7,7 @@ measured against). Larger corpora belong in the pgvector store.
 """
 
 import math
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from rag_system.embeddings.base import Vector
 from rag_system.models import Chunk
@@ -40,6 +40,17 @@ class InMemoryVectorStore:
 
     def __len__(self) -> int:
         return len(self._entries)
+
+    def chunk_ids(self) -> set[str]:
+        return set(self._entries)
+
+    def delete(self, ids: Collection[str]) -> int:
+        """Remove the chunks with these ids; returns how many were stored."""
+        removed = 0
+        for chunk_id in ids:
+            if self._entries.pop(chunk_id, None) is not None:
+                removed += 1
+        return removed
 
     def add(self, chunks: Sequence[Chunk], vectors: Sequence[Vector]) -> None:
         """Upsert chunks with their vectors (stored L2-normalized).

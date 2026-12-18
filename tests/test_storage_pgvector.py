@@ -17,7 +17,7 @@ from rag_system.evaluation import load_dataset, load_records
 from rag_system.ingestion import ingest_directory
 from rag_system.models import Chunk, Document
 from rag_system.retrieval import DenseRetriever
-from rag_system.storage import EmbeddingMismatchError, InMemoryVectorStore
+from rag_system.storage import ChunkingMismatchError, EmbeddingMismatchError, InMemoryVectorStore
 from rag_system.storage.pgvector import PgVectorStore, StorageUnavailableError
 
 DSN = os.environ.get("PGVECTOR_TEST_DSN")
@@ -60,6 +60,7 @@ def open_store(
     dimensions: int = 3,
     model_name: str = "test-model",
     collection: str | None = None,
+    chunking: str | None = None,
 ) -> PgVectorStore:
     assert DSN is not None
     store = PgVectorStore(
@@ -67,6 +68,7 @@ def open_store(
         model_name=model_name,
         dimensions=dimensions,
         collection=collection or collection_name(),
+        chunking=chunking,
     )
     stores.append(store)
     return store
@@ -168,6 +170,55 @@ def test_a_collection_is_bound_to_its_model(stores: list[PgVectorStore]) -> None
     again = open_store([], collection=store.collection)
     assert len(again) == 1
     again.close()
+
+
+def test_chunk_ids_and_delete(stores: list[PgVectorStore]) -> None:
+    first, second, third = chunks_of("one", "two", "three")
+    store = open_store(stores)
+    store.add([first, second, third], [[1, 0, 0], [0, 1, 0], [0, 0, 1]])
+
+    assert store.chunk_ids() == {first.id, second.id, third.id}
+    assert store.delete([first.id, third.id, "not-stored"]) == 2
+    assert store.delete([]) == 0
+    assert store.chunk_ids() == {second.id}
+    assert [hit.chunk for hit in store.search([1, 1, 1], k=5)] == [second]
+
+
+def test_a_collection_is_bound_to_its_chunking(stores: list[PgVectorStore]) -> None:
+    store = open_store(stores, chunking="markdown 300/50")
+    store.add(chunks_of("word"), [[1, 0, 0]])
+
+    with pytest.raises(ChunkingMismatchError, match="built with chunking markdown 300/50"):
+        open_store([], collection=store.collection, chunking="recursive 1000/150")
+
+    unchecked = open_store([], collection=store.collection)
+    assert unchecked.chunking == "markdown 300/50"
+    unchecked.close()
+    same = open_store([], collection=store.collection, chunking="markdown 300/50")
+    assert len(same) == 1
+    same.close()
+
+
+def test_a_collection_without_chunking_records_the_first_one_given(
+    stores: list[PgVectorStore],
+) -> None:
+    store = open_store(stores)
+    assert store.chunking is None
+
+    open_store([], collection=store.collection, chunking="fixed 200/0").close()
+
+    with pytest.raises(ChunkingMismatchError):
+        open_store([], collection=store.collection, chunking="fixed 300/0")
+
+
+def test_a_closed_connection_is_a_typed_error(stores: list[PgVectorStore]) -> None:
+    store = open_store(stores)
+    second = open_store([], collection=store.collection)
+    second.close()
+    with pytest.raises(StorageUnavailableError, match="unavailable"):
+        second.search([1, 0, 0], k=1)
+    with pytest.raises(StorageUnavailableError):
+        second.chunk_ids()
 
 
 @pytest.mark.parametrize("name", ["", "Upper", "1abc", "a-b", "x" * 41, "a; drop table x"])

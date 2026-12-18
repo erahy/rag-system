@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-17 (session 11, plus an afternoon session)
+Last updated: 2026-12-18 (session 13)
 
 ## Objective
 
@@ -15,7 +15,8 @@ reranking) must be measured against baselines, not assumed.
 
 ```
 src/rag_system/
-  config.py        Settings (RAG_ env prefix, nested with __), ChunkingSettings
+  config.py        Settings (RAG_ env prefix, nested with __), ChunkingSettings, StorageSettings
+                   (RAG_STORAGE__BACKEND memory|pgvector, DATABASE_URL as SecretStr, COLLECTION)
   models.py        Document, Chunk (deterministic ids, exact char offsets, self-validating)
   cli.py           python -m rag_system ingest <path> | evaluate <corpus> <dataset>
                    [--strategy --chunk-size --chunk-overlap] [--k ...] [--output results.jsonl]
@@ -26,7 +27,9 @@ src/rag_system/
                    OpenAICompatibleEmbedder (httpx, batching, retries), build_embedder,
                    embed_chunks helper, typed errors
   storage/         VectorStore protocol (upsert, search with metadata/document_id filter,
-                   bound to one model), InMemoryVectorStore (exact cosine)
+                   chunk_ids, delete, bound to one model), InMemoryVectorStore (exact cosine),
+                   PgVectorStore (exact cosine in PostgreSQL, collection bound to model, dimension
+                   and chunking), build_store factory (pgvector imported only when selected)
   retrieval/       Retriever protocol (base.py), DenseRetriever (embedder + store, mismatch
                    refused), BM25Retriever (in-memory inverted index, Lucene idf, no stemming),
                    HybridRetriever (reciprocal rank fusion over 2+ retrievers)
@@ -48,7 +51,8 @@ src/rag_system/
                    invalid markers reported), generate_answer -> Answer, build_chat_model
   _http.py         retry helpers shared by the embedding and chat clients
   corpus_index.py  build_corpus_index -> CorpusIndex (documents, retriever, skipped files), shared by
-                   `ask` and `serve`
+                   `ask` and `serve`; reuses a stored collection after checking its chunk ids;
+                   index_corpus (embed missing chunks, skip stored ones, remove stale ones)
   api/             create_app(index, chat_model, generation): GET /health, POST /search, POST /ask;
                    schemas, errors.py (all exception -> HTTP mapping), middleware.py (request id,
                    one log line per request, last-resort 500)
@@ -56,10 +60,11 @@ src/rag_system/
   cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars]
                    | evaluate-answers <corpus> <dataset> [--output report.json]
                    | serve <corpus> [--host --port + chunking / retriever / reranker options]
+                   | index <corpus> [chunking options] (pgvector backend only)
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
-Planned modules (not built): pgvector store.
+Planned modules (not built): model-backed reranker (`reranking/http.py`).
 
 Key invariant: `Document.text` is the normalized text and every chunk satisfies
 `doc.text[chunk.start:chunk.end] == chunk.text`; citations will be built on these offsets.
@@ -72,7 +77,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 2 | Document ingestion | Done (txt, md, html, pdf) |
 | 3 | Parsing and chunking | Done (fixed, recursive, markdown) |
 | 4 | Embedding provider abstraction | Done (hashing + OpenAI-compatible HTTP; HTTP not run against a live service) |
-| 5 | Vector storage | Done for the store (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012); not yet selectable from CLI/API, no ANN index |
+| 5 | Vector storage | Done (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012; selectable with `RAG_STORAGE__*` for `ask`, `evaluate-answers` and `serve`, filled once by `index`, ADR 0013); no ANN index, `evaluate` stays in memory |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; no model-backed reranker) |
@@ -80,8 +85,8 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
-| 13 | Integration testing | Partial (one test drives a real `serve` process over HTTP; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0012, CI badge, `compose.yaml` for pgvector; no app image) |
+| 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0013, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -95,6 +100,19 @@ mocked server and the scripted double, so a live model run is the remaining Week
 on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider and a key.
 
 ## Completed tasks
+
+- 2026-12-17 (evening): pgvector usable end to end. `StorageSettings` (`RAG_STORAGE__BACKEND`,
+  `DATABASE_URL` as `SecretStr`, `COLLECTION`; pgvector without a URL is a validation error naming
+  the variable), `build_store` factory (used by the first-stage retriever, `CorpusIndex` and
+  `serve`), `index` command (embeds only missing chunk ids, removes stale ones, batches of 256,
+  re-run reports `added 0, already stored N`), `ask` / `evaluate-answers` / `serve` read dense
+  vectors from the collection without embedding and refuse an out-of-date collection (exit 2,
+  names the `index` command). Collections now record their chunking (`rag_collections.chunking`,
+  added in place) and refuse other chunking like other models (`ChunkingMismatchError`).
+  `VectorStore` gained `chunk_ids` / `delete`; `StorageUnavailableError` moved to `storage/base.py`
+  and covers lost connections; API maps it to 503 `vector_store_unavailable`. BM25 stays in memory;
+  `evaluate` stays in memory and says so. 53 new tests (10 need the database), including a real
+  `serve` process restarted on a collection with every stored row unchanged (`xmin`). ADR 0013.
 
 - 2026-12-17 (afternoon): `PgVectorStore` (`storage/pgvector.py`): one table per collection bound to its
   model and dimension, transactional upserts, jsonb metadata filters, exact cosine search with the
@@ -175,8 +193,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 ## Remaining tasks
 
 - A model-backed reranker (cross-encoder or an HTTP rerank endpoint) with typed provider errors.
-- Select the pgvector store from settings, CLI and API; an HNSW index measured against exact search;
-  document-level metadata filters.
+- An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
+  `evaluate`; a way to drop or rebuild a collection from the CLI; document-level metadata filters.
 - Judged groundedness and relevance of answers (needs a judge model); corpus and dataset
   fingerprints in the answer report.
 - A live generation run (prompt wording and citation-following by a real model are unverified).
@@ -191,8 +209,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   scripted replies. The report has no corpus or dataset fingerprint, and a run that stops on provider
   errors loses the answers it had.
 
-- HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); the
-  index is in memory and rebuilt on every start; each `/ask` holds a worker thread for as long as
+- HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); with
+  the memory backend the index is rebuilt on every start (the pgvector backend reuses the stored
+  vectors but still reads and chunks the corpus, and rebuilds BM25); each `/ask` holds a worker thread for as long as
   the chat model takes; `/health` does not check the chat server; `/ask` has never had a live model
   behind it. JSON logs are used by `serve` only, the other commands keep plain text.
 
@@ -245,10 +264,28 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - Query type in v2 is carried only by the id prefix (`id-` / `para-`), because the dataset
   format rejects extra fields; the tests enforce what each prefix promises.
 - pgvector scores are single precision: exact in-memory ties can come back in another order (ADR
-  0012). One connection per store, no pool; no ANN index.
-- BM25 is in-memory only and rebuilt per process; no persistence or incremental deletes API.
+  0012). One connection per store, shared by `serve`'s worker threads (psycopg serializes them), no
+  pool; no ANN index.
+- A pgvector collection is bound to one embedding model and one chunking; other settings need
+  another `RAG_STORAGE__COLLECTION` (no CLI command drops or rebuilds a collection). Running `index`
+  while `serve` is up can make it return chunks of files it did not load; restart `serve` after
+  re-indexing. Collections created before the chunking column record the chunking of the first
+  opener that states one.
+- BM25 is in-memory only and rebuilt per process from the corpus files (also with the pgvector
+  backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-18 (session 13): the persistent-index change (written in the 2026-12-17 evening session,
+which ended before committing; reviewed, re-checked and committed on 2026-12-18) with one README
+paragraph re-wrapped. `pytest` 702 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 676
+passed and 26 skipped without it; ruff, ruff format, mypy (62 source files) clean. `index` re-run by
+hand on Driftwood v1 in a throwaway collection (13 added, then 0 added / 13 already stored, other
+chunking refused with exit 2; collection dropped afterwards).
+
+2026-12-17 (evening): `pytest` 702 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 676
+passed and 26 skipped without it; ruff, ruff format, mypy (62 source files) clean. `index` run by
+hand on Driftwood v2 (93 chunks added, then 0 added / 93 already stored; other chunking refused).
 
 2026-12-17 (afternoon): `pytest` 649 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 633
 passed and 16 skipped without it; ruff, ruff format, mypy (61 source files) clean.
@@ -329,6 +366,13 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 - ADR 0010: answers are scored by their citations against judged evidence, split by whether the
   evidence reached the model; undefined scores are None; no results row until a real model made it.
 
+- ADR 0012: pgvector store with exact search, one table per collection bound to its model, ADR 0011
+  tie order with `COLLATE "C"`, single-precision near-ties measured rather than hidden.
+- ADR 0013: `index` embeds a corpus into a collection once (missing ids only, stale ones removed);
+  `ask` / `serve` only read and refuse an out-of-date collection; collections refuse other
+  chunking; only dense vectors come from the database, BM25 and documents from the files;
+  `evaluate` stays in memory.
+
 - ADR 0006: a new benchmark version instead of editing v1 (recorded rows name v1's fingerprints);
   v2 is a strict superset of v1; query intent encoded in the id prefix and checked by tests.
 
@@ -339,16 +383,15 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 2. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
    action); add corpus and dataset fingerprints to the answer report before recording the result.
 3. A Dockerfile for `serve` (Docker runs on this PC since 2026-12-17, when the user starts it).
-4. Wire `PgVectorStore` into settings, `evaluate`, `ask` and `serve` (persistent index, ingest once),
-   then ingestion over HTTP and an HNSW index measured against exact search.
+4. An HNSW index measured against exact search on a pgvector collection, then ingestion over HTTP
+   into the persistent store (`index` logic behind an endpoint).
 
 ## Exact next step
 
-Make the pgvector store usable: `StorageSettings` (`RAG_STORAGE__BACKEND=memory|pgvector`,
-`RAG_STORAGE__DATABASE_URL` as `SecretStr`, `RAG_STORAGE__COLLECTION`), a `build_store(settings,
-embedder)` factory used by `_first_stage_retriever`, `CorpusIndex` and `serve`, and an `index`
-command that ingests a corpus into a collection once, so `ask` / `serve` can reuse it without
-re-embedding (skip chunks whose ids are already stored). Test with the compose database
-(`PGVECTOR_TEST_DSN`), including a `serve` process restart that keeps its index. Then the HTTP
-reranker (`reranking/http.py`, mocked transport only). CI runs on Ubuntu only; Windows is the
-development machine, where every session runs the suite.
+A model-backed reranker behind the `Reranker` protocol: `reranking/http.py`, a client for a
+Jina / Cohere-style HTTP rerank endpoint (`POST {base_url}/rerank` with query and documents,
+scores by index), using the `_http.py` retry helpers, typed provider errors (unreachable vs bad
+response, key never logged), a `RerankerProvider` value and settings in `RAG_RERANKING__*`, and
+`--reranker http` on `evaluate`, `ask` and `serve`. Test with `httpx.MockTransport` only (no rerank
+server on this PC); record no benchmark row until a real server has run. CI runs on Ubuntu only;
+Windows is the development machine, where every session runs the suite.

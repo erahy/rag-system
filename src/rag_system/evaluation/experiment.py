@@ -35,6 +35,7 @@ from rag_system.config import (
     RerankingSettings,
     RetrievalMethod,
     RetrievalSettings,
+    StorageSettings,
 )
 from rag_system.embeddings.base import Embedder
 from rag_system.evaluation.dataset import EvalQuery
@@ -43,7 +44,7 @@ from rag_system.ingestion import ingest_directory
 from rag_system.models import Chunk, Document
 from rag_system.reranking import RerankingRetriever, build_reranker
 from rag_system.retrieval import BM25Retriever, DenseRetriever, HybridRetriever, Retriever
-from rag_system.storage import InMemoryVectorStore
+from rag_system.storage import VectorStore, build_store
 
 RECORD_SCHEMA_VERSION = 3
 
@@ -216,15 +217,21 @@ def build_retriever(
     embedder: Embedder | None,
     chunks: Sequence[Chunk],
     reranking: RerankingSettings | None = None,
+    store: VectorStore | None = None,
 ) -> Retriever:
-    """Index ``chunks`` with the configured method (dense and hybrid use exact in-memory search).
+    """Index ``chunks`` with the configured method.
 
-    With ``reranking``, the retriever is wrapped so that its candidates are reranked.
+    Dense and hybrid retrieval embed ``chunks`` into a new exact in-memory store, unless ``store``
+    is given: it must already hold exactly these chunks (a pgvector collection filled by
+    :func:`rag_system.corpus_index.index_corpus`) and is searched without embedding them again.
+    BM25 always indexes ``chunks`` in memory. With ``reranking``, the retriever is wrapped so that
+    its candidates are reranked.
 
     Raises:
         ValueError: the method needs an embedder and ``embedder`` is ``None``.
+        EmbeddingMismatchError: ``store`` holds vectors of another model.
     """
-    retriever = _first_stage_retriever(settings, embedder, chunks)
+    retriever = _first_stage_retriever(settings, embedder, chunks, store)
     if reranking is None:
         return retriever
     return RerankingRetriever(
@@ -233,15 +240,20 @@ def build_retriever(
 
 
 def _first_stage_retriever(
-    settings: RetrievalSettings, embedder: Embedder | None, chunks: Sequence[Chunk]
+    settings: RetrievalSettings,
+    embedder: Embedder | None,
+    chunks: Sequence[Chunk],
+    store: VectorStore | None = None,
 ) -> Retriever:
     dense: DenseRetriever | None = None
     if settings.uses_embeddings:
         if embedder is None:
             raise ValueError(f"{settings.method.value} retrieval needs an embedder")
-        store = InMemoryVectorStore(model_name=embedder.model_name, dimensions=embedder.dimensions)
-        dense = DenseRetriever(embedder, store)
-        dense.index(chunks)
+        if store is None:
+            dense = DenseRetriever(embedder, build_store(StorageSettings(), embedder))
+            dense.index(chunks)
+        else:
+            dense = DenseRetriever(embedder, store)
         if settings.method is RetrievalMethod.DENSE:
             return dense
 

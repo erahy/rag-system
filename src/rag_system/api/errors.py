@@ -15,6 +15,7 @@ from rag_system.api.schemas import ErrorDetail, ErrorResponse
 from rag_system.embeddings.errors import EmbeddingError, EmbeddingProviderError
 from rag_system.generation import ChatProviderError, GenerationError
 from rag_system.observability import request_id_var
+from rag_system.storage import StorageUnavailableError
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +69,13 @@ async def _embedding_failed(_: Request, exc: Exception) -> JSONResponse:
     return error_response(502, "embedding_error", "The query could not be embedded.")
 
 
+async def _store_unavailable(_: Request, exc: Exception) -> JSONResponse:
+    logger.error("vector store unavailable: %s", exc)
+    return error_response(
+        503, "vector_store_unavailable", "The vector database could not be reached."
+    )
+
+
 async def _invalid_request(_: Request, exc: Exception) -> JSONResponse:
     assert isinstance(exc, RequestValidationError)
     problems = [
@@ -92,5 +100,6 @@ def install_error_handlers(app: FastAPI) -> None:
     app.add_exception_handler(ChatModelNotConfiguredError, _not_configured)
     app.add_exception_handler(GenerationError, _generation_failed)
     app.add_exception_handler(EmbeddingError, _embedding_failed)
+    app.add_exception_handler(StorageUnavailableError, _store_unavailable)
     app.add_exception_handler(RequestValidationError, _invalid_request)
     app.add_exception_handler(HTTPException, _http_error)

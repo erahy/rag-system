@@ -2,40 +2,43 @@
 
 Each collection is one table, ``rag_chunks_<collection>``, bound to one embedding model and
 dimension through a row in ``rag_collections``; opening a collection with another model or size
-raises :class:`EmbeddingMismatchError`. Vectors are stored L2-normalized, as in the in-memory
-store, so the inner product is the cosine similarity. There is no approximate index: every query
-scans the collection, so results match :class:`InMemoryVectorStore` up to pgvector's single
-precision, and the tie order is the one :func:`ranking_key` defines (text compared byte-wise with
-``COLLATE "C"``, which for UTF-8 is code-point order, as in Python).
+raises :class:`EmbeddingMismatchError`. A collection opened with a chunking description records
+it, and opening it later with another one raises :class:`ChunkingMismatchError`. Vectors are
+stored L2-normalized, as in the in-memory store, so the inner product is the cosine similarity.
+There is no approximate index: every query scans the collection, so results match
+:class:`InMemoryVectorStore` up to pgvector's single precision, and the tie order is the one
+:func:`ranking_key` defines (text compared byte-wise with ``COLLATE "C"``, which for UTF-8 is
+code-point order, as in Python).
 """
 
 import json
 import math
-import re
-from collections.abc import Sequence
+from collections.abc import Collection, Iterator, Sequence
+from contextlib import contextmanager
 from types import TracebackType
 from typing import Any, Final, Self, cast
 
 import psycopg
 from psycopg import sql
 
+from rag_system.config import check_collection_name
 from rag_system.embeddings.base import Vector
 from rag_system.models import Chunk, Metadata
 from rag_system.storage.base import (
     DOCUMENT_ID_KEY,
+    ChunkingMismatchError,
     EmbeddingMismatchError,
     MetadataFilter,
     SearchHit,
     StorageError,
+    StorageUnavailableError,
 )
 
-_COLLECTION_NAME: Final = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+__all__ = ["MAX_DIMENSIONS", "PgVectorStore", "StorageUnavailableError"]
+
 MAX_DIMENSIONS: Final = 16000
 """pgvector's limit for the ``vector`` type."""
-
-
-class StorageUnavailableError(StorageError):
-    """The database could not be reached or refused the connection."""
+CONNECT_TIMEOUT_SECONDS: Final = 10
 
 
 class PgVectorStore:
@@ -51,33 +54,38 @@ class PgVectorStore:
         model_name: str,
         dimensions: int,
         collection: str = "default",
+        chunking: str | None = None,
     ) -> None:
         """Connect, create the extension and tables if needed, and check the collection's model.
+
+        ``chunking`` describes how the stored chunks were cut (any string; the factory passes the
+        chunking settings as JSON). A collection without one records it; ``None`` skips the check.
 
         Raises:
             ValueError: empty model name, dimensions out of range, or an invalid collection name.
             StorageUnavailableError: the database cannot be reached.
             EmbeddingMismatchError: the collection exists for another model or dimension.
+            ChunkingMismatchError: the collection was built with another ``chunking``.
         """
         if not model_name.strip():
             raise ValueError("model_name must not be empty")
         if not 1 <= dimensions <= MAX_DIMENSIONS:
             raise ValueError(f"dimensions must be between 1 and {MAX_DIMENSIONS}, got {dimensions}")
-        if not _COLLECTION_NAME.match(collection):
-            raise ValueError(
-                f"invalid collection name {collection!r}: lowercase letters, digits and '_', "
-                "starting with a letter, at most 40 characters"
-            )
+        check_collection_name(collection)
         self._model_name = model_name
         self._dimensions = dimensions
         self._collection = collection
+        self._chunking = chunking
         self._table = sql.Identifier(f"rag_chunks_{collection}")
         try:
-            self._conn = psycopg.connect(conninfo, autocommit=True)
+            self._conn = psycopg.connect(
+                conninfo, autocommit=True, connect_timeout=CONNECT_TIMEOUT_SECONDS
+            )
         except psycopg.OperationalError as error:
             raise StorageUnavailableError(f"cannot connect to PostgreSQL: {error}") from error
         try:
-            self._set_up()
+            with _reachable():
+                self._set_up()
         except BaseException:
             self._conn.close()
             raise
@@ -94,9 +102,31 @@ class PgVectorStore:
     def collection(self) -> str:
         return self._collection
 
+    @property
+    def chunking(self) -> str | None:
+        """The chunking the collection was built with, if it recorded one."""
+        return self._chunking
+
     def __len__(self) -> int:
-        row = self._conn.execute(sql.SQL("SELECT count(*) FROM {}").format(self._table)).fetchone()
+        with _reachable():
+            statement = sql.SQL("SELECT count(*) FROM {}").format(self._table)
+            row = self._conn.execute(statement).fetchone()
         return int(row[0]) if row else 0
+
+    def chunk_ids(self) -> set[str]:
+        """Ids of every stored chunk."""
+        with _reachable():
+            rows = self._conn.execute(sql.SQL("SELECT id FROM {}").format(self._table)).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def delete(self, ids: Collection[str]) -> int:
+        """Remove the chunks with these ids; returns how many were stored."""
+        if not ids:
+            return 0
+        statement = sql.SQL("DELETE FROM {} WHERE id = ANY(%s)").format(self._table)
+        with _reachable():
+            cursor = self._conn.execute(statement, (list(ids),))
+        return cursor.rowcount
 
     def add(self, chunks: Sequence[Chunk], vectors: Sequence[Vector]) -> None:
         """Upsert chunks with their vectors (stored L2-normalized), in one transaction.
@@ -128,7 +158,7 @@ class PgVectorStore:
             "start_offset = EXCLUDED.start_offset, end_offset = EXCLUDED.end_offset, "
             "metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding"
         ).format(self._table)
-        with self._conn.transaction(), self._conn.cursor() as cursor:
+        with _reachable(), self._conn.transaction(), self._conn.cursor() as cursor:
             cursor.executemany(statement, rows)
 
     def search(self, query: Vector, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
@@ -161,7 +191,8 @@ class PgVectorStore:
             '{} ORDER BY score DESC, text COLLATE "C", start_offset, id LIMIT %s'
         ).format(self._table, filter_clause)
         parameters.append(k)
-        rows = self._conn.execute(statement, parameters).fetchall()
+        with _reachable():
+            rows = self._conn.execute(statement, parameters).fetchall()
         return [
             SearchHit(
                 Chunk(
@@ -207,13 +238,15 @@ class PgVectorStore:
                 "CREATE TABLE IF NOT EXISTS rag_collections ("
                 "name text PRIMARY KEY, model_name text NOT NULL, dimensions integer NOT NULL)"
             )
+            # Added after the first release of this table; NULL means "not recorded".
+            self._conn.execute("ALTER TABLE rag_collections ADD COLUMN IF NOT EXISTS chunking text")
             self._conn.execute(
-                "INSERT INTO rag_collections (name, model_name, dimensions) VALUES (%s, %s, %s) "
-                "ON CONFLICT (name) DO NOTHING",
-                (self._collection, self._model_name, self._dimensions),
+                "INSERT INTO rag_collections (name, model_name, dimensions, chunking) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (name) DO NOTHING",
+                (self._collection, self._model_name, self._dimensions, self._chunking),
             )
             row = self._conn.execute(
-                "SELECT model_name, dimensions FROM rag_collections WHERE name = %s",
+                "SELECT model_name, dimensions, chunking FROM rag_collections WHERE name = %s",
                 (self._collection,),
             ).fetchone()
             if row is None:  # pragma: no cover - inserted or present above
@@ -222,6 +255,18 @@ class PgVectorStore:
                 raise EmbeddingMismatchError(
                     f"collection {self._collection!r} holds {row[0]} ({row[1]} dims), "
                     f"not {self._model_name} ({self._dimensions} dims)"
+                )
+            if self._chunking is None:
+                self._chunking = row[2]
+            elif row[2] is None:
+                self._conn.execute(
+                    "UPDATE rag_collections SET chunking = %s WHERE name = %s",
+                    (self._chunking, self._collection),
+                )
+            elif row[2] != self._chunking:
+                raise ChunkingMismatchError(
+                    f"collection {self._collection!r} was built with chunking {row[2]}, "
+                    f"not {self._chunking}"
                 )
             self._conn.execute(
                 sql.SQL(
@@ -243,6 +288,15 @@ class PgVectorStore:
         if norm == 0.0:
             return [0.0] * self._dimensions
         return [value / norm for value in vector]
+
+
+@contextmanager
+def _reachable() -> Iterator[None]:
+    """Report a lost or refused connection as :class:`StorageUnavailableError`."""
+    try:
+        yield
+    except psycopg.OperationalError as error:
+        raise StorageUnavailableError(f"PostgreSQL is unavailable: {error}") from error
 
 
 def _literal(vector: Vector) -> str:

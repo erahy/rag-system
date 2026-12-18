@@ -15,6 +15,8 @@ from rag_system.config import (
     RetrievalMethod,
     RetrievalSettings,
     Settings,
+    StorageBackend,
+    StorageSettings,
 )
 
 
@@ -204,3 +206,47 @@ class TestRerankingSettings:
     def test_invalid_values_are_rejected(self, values: dict[str, object], message: str) -> None:
         with pytest.raises(ValidationError, match=message):
             RerankingSettings.model_validate(values)
+
+
+class TestStorageSettings:
+    def test_defaults_to_the_memory_backend(self) -> None:
+        settings = Settings(_env_file=None).storage
+        assert settings == StorageSettings(
+            backend=StorageBackend.MEMORY, database_url=None, collection="default"
+        )
+
+    def test_reads_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RAG_STORAGE__BACKEND", "pgvector")
+        monkeypatch.setenv("RAG_STORAGE__DATABASE_URL", "postgresql://u:pw-secret@db:5432/rag")
+        monkeypatch.setenv("RAG_STORAGE__COLLECTION", "driftwood_md300")
+        settings = Settings(_env_file=None)
+        storage = settings.storage
+        assert storage.backend is StorageBackend.PGVECTOR
+        assert storage.collection == "driftwood_md300"
+        assert storage.database_url is not None
+        assert storage.database_url.get_secret_value() == "postgresql://u:pw-secret@db:5432/rag"
+        assert "pw-secret" not in repr(settings)
+        assert "pw-secret" not in str(settings.model_dump())
+
+    @pytest.mark.parametrize("url", [None, "", "   "])
+    def test_pgvector_needs_a_database_url(self, url: str | None) -> None:
+        with pytest.raises(ValidationError, match="RAG_STORAGE__DATABASE_URL"):
+            StorageSettings.model_validate({"backend": "pgvector", "database_url": url})
+
+    def test_memory_backend_ignores_a_missing_url(self) -> None:
+        assert StorageSettings(backend=StorageBackend.MEMORY).database_url is None
+
+    @pytest.mark.parametrize(
+        "name", ["", "Default", "1st", "with-dash", "a b", "x" * 41, "drop;table", "ü"]
+    )
+    def test_invalid_collection_names_are_rejected(self, name: str) -> None:
+        with pytest.raises(ValidationError, match="invalid collection name"):
+            StorageSettings(collection=name)
+
+    @pytest.mark.parametrize("name", ["a", "driftwood_v2", "c" + "9" * 39])
+    def test_valid_collection_names(self, name: str) -> None:
+        assert StorageSettings(collection=name).collection == name
+
+    def test_unknown_backend_is_rejected(self) -> None:
+        with pytest.raises(ValidationError, match="memory"):
+            StorageSettings.model_validate({"backend": "sqlite"})

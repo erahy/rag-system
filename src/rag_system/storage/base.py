@@ -1,6 +1,6 @@
 """The vector-store contract shared by every storage backend."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import NamedTuple, Protocol
 
 from rag_system.embeddings.base import Vector
@@ -26,6 +26,18 @@ class EmbeddingMismatchError(StorageError):
     """
 
 
+class ChunkingMismatchError(StorageError):
+    """A stored collection was built with other chunking settings than the ones in use.
+
+    Chunks cut two ways would both match a query and crowd each other out, so a persistent store
+    refuses to be opened, or filled, with another chunking than the one it holds.
+    """
+
+
+class StorageUnavailableError(StorageError):
+    """The database could not be reached, refused the connection, or dropped it."""
+
+
 class SearchHit(NamedTuple):
     chunk: Chunk
     score: float
@@ -39,6 +51,8 @@ class VectorStore(Protocol):
     A store is bound to one embedding model and dimension. ``add`` upserts by chunk id, so
     re-indexing the same chunks is idempotent. ``search`` returns at most ``k`` hits, best first,
     ties ordered by :func:`ranking_key` so results are the same on every machine.
+    ``chunk_ids`` and ``delete`` let an indexer compare a store with a corpus and bring it up to
+    date without embedding chunks it already holds.
     """
 
     @property
@@ -52,6 +66,10 @@ class VectorStore(Protocol):
     def search(
         self, query: Vector, k: int, where: MetadataFilter | None = None
     ) -> list[SearchHit]: ...
+
+    def chunk_ids(self) -> set[str]: ...
+
+    def delete(self, ids: Collection[str]) -> int: ...
 
     def __len__(self) -> int: ...
 

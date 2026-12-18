@@ -11,6 +11,9 @@
   a judged dataset and score the citations against the judged evidence.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
   and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
+- ``python -m rag_system index <corpus>``: embed a corpus into the pgvector collection that
+  ``RAG_STORAGE__*`` names, skipping chunks it already holds, so that ``ask``, ``evaluate-answers``
+  and ``serve`` with dense or hybrid retrieval reuse it instead of embedding the corpus again.
 """
 
 import argparse
@@ -35,8 +38,17 @@ from rag_system.config import (
     RetrievalMethod,
     RetrievalSettings,
     Settings,
+    StorageBackend,
+    StorageSettings,
 )
-from rag_system.corpus_index import CorpusIndex, EmptyCorpusError, build_corpus_index
+from rag_system.corpus_index import (
+    CollectionOutOfDateError,
+    CorpusIndex,
+    EmptyCorpusError,
+    IndexReport,
+    build_corpus_index,
+    index_corpus,
+)
 from rag_system.embeddings import Embedder, build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
@@ -60,12 +72,23 @@ from rag_system.generation import (
 )
 from rag_system.ingestion import ingest_path
 from rag_system.observability import configure_json_logging
+from rag_system.storage import (
+    ChunkingMismatchError,
+    EmbeddingMismatchError,
+    StorageError,
+    StorageUnavailableError,
+    VectorStore,
+    build_store,
+)
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
 EXIT_USAGE = 2
 EXIT_NO_MODEL = 2
 """``ask``, ``evaluate-answers``: no chat model configured, or its server is unreachable."""
+EXIT_NO_STORE = 2
+"""pgvector backend: the database is unreachable, or the collection was built for another
+embedding model or chunking, or is out of date with the corpus."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -157,6 +180,21 @@ def _parser() -> argparse.ArgumentParser:
     _add_retrieval_options(serve, default=RetrievalMethod.BM25)
     serve.add_argument("--host", default="127.0.0.1", help="Address (default: %(default)s).")
     serve.add_argument("--port", type=int, default=8000, help="Port (default: %(default)s).")
+
+    index = commands.add_parser(
+        "index",
+        help="Embed a corpus into the pgvector collection once, for ask and serve to reuse.",
+        description=(
+            "Needs RAG_STORAGE__BACKEND=pgvector and RAG_STORAGE__DATABASE_URL. Ingests and chunks "
+            "every file in CORPUS, embeds only the chunks the collection (RAG_STORAGE__COLLECTION) "
+            "does not hold yet, and removes stored chunks that are no longer in the corpus, so a "
+            "re-run after no change embeds nothing. A collection is bound to one embedding model "
+            "and one chunking; other settings are refused (use another collection). ask, "
+            "evaluate-answers and serve then read dense vectors from it; BM25 stays in memory."
+        ),
+    )
+    index.add_argument("corpus", type=Path, help="Directory of documents to index.")
+    _add_chunking_options(index)
     return parser
 
 
@@ -290,10 +328,16 @@ def _evaluate(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         chunking = _chunking_settings(args)
         retrieval = _retrieval_settings(args)
         reranking = _reranking_settings(args)
-        embedding_settings = Settings().embeddings
+        settings = Settings()
     except ValidationError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
         return EXIT_USAGE
+    embedding_settings = settings.embeddings
+    if settings.storage.backend is not StorageBackend.MEMORY:
+        print(
+            "note: evaluate always uses the exact in-memory store; RAG_STORAGE__BACKEND is ignored",
+            file=err,
+        )
     if any(k < 1 for k in args.k):
         print("error: --k values must be positive", file=err)
         return EXIT_USAGE
@@ -365,6 +409,7 @@ class _Answering:
     chat_model: ChatModel
     generation: GenerationSettings
     embedder: Embedder | None
+    store: VectorStore | None
 
 
 def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | int:
@@ -380,7 +425,7 @@ def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | in
         retrieval = _retrieval_settings(args)
         reranking = _reranking_settings(args)
         generation = _generation_settings(args)
-        embedding_settings = Settings().embeddings
+        settings = Settings()
     except ValidationError as exc:
         print(f"error: invalid settings:\n{exc}", file=err)
         return EXIT_USAGE
@@ -394,18 +439,23 @@ def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | in
         print(f"error: no chat model configured: {exc}", file=err)
         return EXIT_NO_MODEL
 
-    embedder = build_embedder(embedding_settings) if retrieval.uses_embeddings else None
-    index: CorpusIndex | None = None
+    embedder = build_embedder(settings.embeddings) if retrieval.uses_embeddings else None
+    store: VectorStore | None = None
+    index: CorpusIndex | int | None = None
     try:
-        index = _load_index(corpus, chunking, retrieval, embedder, reranking, err)
+        opened = _open_store(settings.storage, embedder, chunking, err)
+        if isinstance(opened, int):
+            return opened
+        store = opened
+        index = _load_index(corpus, chunking, retrieval, embedder, reranking, store, err)
     except EmbeddingError as exc:
         return _report_answering_error(exc, err)
     finally:
-        if index is None:
-            _close(chat_model, embedder)
-    if index is None:
-        return EXIT_USAGE
-    return _Answering(index, chat_model, generation, embedder)
+        if not isinstance(index, CorpusIndex):
+            _close(chat_model, embedder, store)
+    if not isinstance(index, CorpusIndex):
+        return EXIT_USAGE if index is None else index
+    return _Answering(index, chat_model, generation, embedder, store)
 
 
 def _report_answering_error(error: GenerationError | EmbeddingError, err: TextIO) -> int:
@@ -445,8 +495,10 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         )
     except (GenerationError, EmbeddingError) as exc:
         return _report_answering_error(exc, err)
+    except StorageError as exc:
+        return _report_storage_error(exc, args.corpus, err)
     finally:
-        _close(ready.chat_model, ready.embedder)
+        _close(ready.chat_model, ready.embedder, ready.store)
 
     _print_answer(answer, out)
     return EXIT_OK
@@ -476,8 +528,10 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         )
     except (GenerationError, EmbeddingError) as exc:
         return _report_answering_error(exc, err)
+    except StorageError as exc:
+        return _report_storage_error(exc, args.corpus, err)
     finally:
-        _close(ready.chat_model, ready.embedder)
+        _close(ready.chat_model, ready.embedder, ready.store)
 
     _print_answer_report(report, out)
     if output is not None:
@@ -500,9 +554,14 @@ def _load_index(
     retrieval: RetrievalSettings,
     embedder: Embedder | None,
     reranking: RerankingSettings | None,
+    store: VectorStore | None,
     err: TextIO,
-) -> CorpusIndex | None:
-    """Index ``corpus``, reporting skipped files; ``None`` (already reported) if none loaded."""
+) -> CorpusIndex | int | None:
+    """Index ``corpus``, reporting skipped files.
+
+    ``None`` (already reported) if no file loaded; an exit code (already reported) if ``store``
+    is out of date with the corpus.
+    """
     index: CorpusIndex | None
     try:
         index = build_corpus_index(
@@ -511,15 +570,128 @@ def _load_index(
             retrieval=retrieval,
             embedder=embedder,
             reranking=reranking,
+            store=store,
         )
         failures = index.failures
     except EmptyCorpusError as exc:
         index, failures = None, exc.failures
+    except CollectionOutOfDateError as exc:
+        return _report_storage_error(exc, corpus, err)
     for failure in failures:
         print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
     if index is None:
         print(f"error: {corpus} contains no loadable documents", file=err)
     return index
+
+
+def _open_store(
+    storage: StorageSettings,
+    embedder: Embedder | None,
+    chunking: ChunkingSettings,
+    err: TextIO,
+) -> VectorStore | int | None:
+    """The pgvector collection for dense retrieval, ``None`` when the corpus is embedded in
+    memory (memory backend, or BM25 without an embedder), or the exit code of the problem
+    reported."""
+    if storage.backend is StorageBackend.MEMORY or embedder is None:
+        return None
+    try:
+        return build_store(storage, embedder, chunking=chunking)
+    except StorageError as exc:
+        return _report_storage_error(exc, None, err)
+
+
+def _report_storage_error(error: StorageError, corpus: Path | None, err: TextIO) -> int:
+    """Print a one-line message with what to do about it and return the exit code."""
+    if isinstance(error, StorageUnavailableError):
+        print(
+            f"error: could not reach the vector database ({error}). Start it (docker compose "
+            "up -d --wait) or check RAG_STORAGE__DATABASE_URL.",
+            file=err,
+        )
+    elif isinstance(error, EmbeddingMismatchError | ChunkingMismatchError):
+        print(
+            f"error: {error}. Use the settings the collection was built with, or another "
+            "RAG_STORAGE__COLLECTION.",
+            file=err,
+        )
+    elif isinstance(error, CollectionOutOfDateError):
+        print(
+            f"error: {error}. Run: python -m rag_system index {corpus} (with the same chunking "
+            "and embedding settings).",
+            file=err,
+        )
+    else:
+        print(f"error: {error}", file=err)
+    return EXIT_NO_STORE
+
+
+def _index(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    try:
+        chunking = _chunking_settings(args)
+        settings = Settings()
+    except ValidationError as exc:
+        print(f"error: invalid settings:\n{exc}", file=err)
+        return EXIT_USAGE
+    if settings.storage.backend is StorageBackend.MEMORY:
+        print(
+            "error: index fills a persistent collection; set RAG_STORAGE__BACKEND=pgvector and "
+            "RAG_STORAGE__DATABASE_URL (the memory backend keeps nothing between runs)",
+            file=err,
+        )
+        return EXIT_USAGE
+    corpus: Path = args.corpus
+    if not corpus.is_dir():
+        print(f"error: {corpus} is not a directory", file=err)
+        return EXIT_USAGE
+
+    embedder = build_embedder(settings.embeddings)
+    store: VectorStore | None = None
+    try:
+        opened = _open_store(settings.storage, embedder, chunking, err)
+        if isinstance(opened, int):
+            return opened
+        assert opened is not None  # pgvector backend with an embedder
+        store = opened
+        report = index_corpus(corpus, chunking=chunking, embedder=embedder, store=store)
+    except EmptyCorpusError as exc:
+        for failure in exc.failures:
+            print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
+        print(f"error: {corpus} contains no loadable documents", file=err)
+        return EXIT_USAGE
+    except EmbeddingError as exc:
+        print(f"error: embedding failed: {exc} (chunks stored so far are kept)", file=err)
+        return EXIT_FAILURES
+    except StorageError as exc:
+        return _report_storage_error(exc, corpus, err)
+    finally:
+        _close(embedder, store)
+    _print_index_report(
+        report, settings.storage.collection, embedder.model_name, chunking, out, err
+    )
+    return EXIT_OK
+
+
+def _print_index_report(
+    report: IndexReport,
+    collection: str,
+    model_name: str,
+    chunking: ChunkingSettings,
+    out: TextIO,
+    err: TextIO,
+) -> None:
+    for failure in report.failures:
+        print(f"warning: skipped {failure.path}: {failure.error_type}", file=err)
+    print(
+        f"collection {collection}: {model_name}, {chunking.strategy.value} "
+        f"{chunking.chunk_size}/{chunking.chunk_overlap}; {report.documents} documents, "
+        f"{report.chunks} chunks",
+        file=out,
+    )
+    print(
+        f"added {report.added}, already stored {report.skipped}, removed {report.removed}",
+        file=out,
+    )
 
 
 def _close(*clients: object) -> None:
@@ -553,15 +725,21 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     generation = settings.generation
     embedder = build_embedder(settings.embeddings) if retrieval.uses_embeddings else None
     chat_model = build_chat_model(generation) if generation.model is not None else None
+    store: VectorStore | None = None
     try:
-        index = _load_index(corpus, chunking, retrieval, embedder, reranking, err)
-        if index is None:
-            return EXIT_USAGE
+        opened = _open_store(settings.storage, embedder, chunking, err)
+        if isinstance(opened, int):
+            return opened
+        store = opened
+        index = _load_index(corpus, chunking, retrieval, embedder, reranking, store, err)
+        if not isinstance(index, CorpusIndex):
+            return EXIT_USAGE if index is None else index
         if chat_model is None:
             print("warning: RAG_GENERATION__MODEL is not set; /ask will answer 503", file=err)
+        stored = f", vectors from collection {settings.storage.collection}" if store else ""
         print(
             f"indexed {corpus}: {len(index.documents)} documents, {index.chunk_count} chunks, "
-            f"{index.retriever.name}; serving on http://{args.host}:{args.port}",
+            f"{index.retriever.name}{stored}; serving on http://{args.host}:{args.port}",
             file=out,
             flush=True,
         )
@@ -573,7 +751,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         print(f"error: embedding failed: {exc}", file=err)
         return EXIT_FAILURES
     finally:
-        _close(chat_model, embedder)
+        _close(chat_model, embedder, store)
     return EXIT_OK
 
 
@@ -627,4 +805,6 @@ def main(
         return _evaluate_answers(args, out, err)
     if args.command == "serve":
         return _serve(args, out, err)
+    if args.command == "index":
+        return _index(args, out, err)
     raise AssertionError(f"unhandled command {args.command!r}")

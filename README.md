@@ -50,8 +50,10 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   upserts in one transaction, jsonb metadata filters, exact cosine search with the same tie order.
   pgvector stores single-precision floats, so scores differ from the in-memory store by about
   1e-8 and exact ties can come back in another order: on Driftwood v2, 6 of 640 top-10 positions
-  hold another member of a near-tie, and no other position differs (a test checks this). It is not
-  yet selectable from the CLI or the API. See ADR 0012.
+  hold another member of a near-tie, and no other position differs (a test checks this). See ADR
+  0012. `RAG_STORAGE__BACKEND=pgvector` selects it for `ask`, `evaluate-answers` and `serve`, after
+  the `index` command has embedded the corpus into a collection once (see
+  [Persistent index with pgvector](#persistent-index-with-pgvector) and ADR 0013).
 - **Retrieval** (`rag_system.retrieval`): three retrievers behind one `Retriever` protocol
   (`retrieve(query, k, where)`, best first, ties ordered by chunk text and offset, same metadata and
   `document_id` filters):
@@ -125,10 +127,11 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 
 ## Planned (not implemented yet)
 
-Choosing the pgvector store from the CLI and API (with an approximate HNSW index for large
-corpora), document-level metadata filters, a model-backed reranker (measured
-against the recorded lexical baseline), judged groundedness and relevance of answers, streaming and token-aware
-context budgets for generation, ingestion over HTTP and Docker packaging.
+An approximate HNSW index for the pgvector store (measured against exact search), a connection
+pool for `serve`, pgvector for `evaluate`, document-level metadata filters, a model-backed
+reranker (measured against the recorded lexical baseline), judged groundedness and relevance of
+answers, streaming and token-aware context budgets for generation, ingestion over HTTP and Docker
+packaging.
 
 ## Setup
 
@@ -150,7 +153,7 @@ The pgvector store and its tests need a PostgreSQL with pgvector. `compose.yaml`
 ```powershell
 docker compose up -d --wait
 $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
-.venv\Scripts\python -m pytest tests/test_storage_pgvector.py
+.venv\Scripts\python -m pytest tests/test_storage_pgvector.py tests/test_cli_index.py
 ```
 
 ## Configuration
@@ -180,6 +183,9 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_RERANKING__PROVIDER` | `lexical_coverage` | Reranker used when a command passes `--reranker` (lexical baseline, not a model) |
 | `RAG_RERANKING__CANDIDATE_DEPTH` | `20` | Candidates taken from the retriever and reranked (> 0) |
 | `RAG_RERANKING__IDENTIFIER_WEIGHT` | `2` | `lexical_coverage`: weight of an exact identifier match; a plain term weighs 1 |
+| `RAG_STORAGE__BACKEND` | `memory` | `memory` (embed the corpus in every process) or `pgvector` (read the collection `index` filled) |
+| `RAG_STORAGE__DATABASE_URL` | unset | PostgreSQL connection string; required for `pgvector`, kept secret (it holds a password) |
+| `RAG_STORAGE__COLLECTION` | `default` | Collection name (`[a-z][a-z0-9_]*`, at most 40 characters): one per corpus, embedding model and chunking |
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,
@@ -261,7 +267,9 @@ print(answer.invalid_markers, answer.uncited)  # [7] False: only 5 passages were
 .venv\Scripts\python -m rag_system serve benchmarks\driftwood\v2\corpus --strategy markdown --chunk-size 300 --chunk-overlap 50 --port 8000
 ```
 
-`serve` indexes the corpus once (restart it to pick up changed files) and takes the same chunking,
+`serve` indexes the corpus once at startup (restart it to pick up changed files; with the
+pgvector backend it reuses the stored vectors, see
+[Persistent index with pgvector](#persistent-index-with-pgvector)) and takes the same chunking,
 retriever and reranker options as `ask`. It has no authentication and listens on 127.0.0.1 unless
 `--host` says otherwise. Without `RAG_GENERATION__MODEL` it is search-only: `/ask` answers 503.
 Interactive API documentation is at `/docs`.
@@ -287,11 +295,45 @@ chunker) or on `document_id`. Every error has the same shape:
 | --- | --- |
 | 422 | `invalid_request` (`fields` names the invalid fields) |
 | 502 | `chat_model_error`, `embedding_error`: the provider answered, but not usably |
-| 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable` |
+| 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable`, `vector_store_unavailable` |
 | 500 | `internal_error`; the traceback is in the log under the same request id |
 
 Each request is logged to stderr as one JSON line with its `X-Request-ID` (the caller's, or a new
 one), status, duration and counts. Questions and answers are not logged.
+
+## Persistent index with pgvector
+
+By default every `ask`, `evaluate-answers` and `serve` run embeds the whole corpus in memory. With
+the pgvector backend the corpus is embedded once by `index`, and dense and hybrid retrieval read
+the stored vectors:
+
+```powershell
+docker compose up -d --wait
+$env:RAG_STORAGE__BACKEND = "pgvector"
+$env:RAG_STORAGE__DATABASE_URL = "postgresql://rag:rag@127.0.0.1:5442/rag"   # compose's local-only credentials
+$env:RAG_STORAGE__COLLECTION = "driftwood_v2_md300"
+.venv\Scripts\python -m rag_system index benchmarks\driftwood\v2\corpus --strategy markdown --chunk-size 300 --chunk-overlap 50
+# collection driftwood_v2_md300: hashing-blake2b-256, markdown 300/50; 11 documents, 93 chunks
+# added 93, already stored 0, removed 0
+.venv\Scripts\python -m rag_system index benchmarks\driftwood\v2\corpus --strategy markdown --chunk-size 300 --chunk-overlap 50
+# added 0, already stored 93, removed 0
+.venv\Scripts\python -m rag_system serve benchmarks\driftwood\v2\corpus --retriever hybrid --strategy markdown --chunk-size 300 --chunk-overlap 50
+```
+
+- `index` embeds only the chunks the collection does not hold (by chunk id) and removes stored
+  chunks that are no longer in the corpus, so a re-run after a change embeds only what changed.
+  Work is stored in batches of 256 chunks; an interrupted run keeps them.
+- A collection records its embedding model, dimension and chunking. Opening it with other
+  settings (in `index`, `ask` or `serve`) exits with code 2 instead of mixing chunks; use another
+  `RAG_STORAGE__COLLECTION` for other settings.
+- `ask`, `evaluate-answers` and `serve` still read and chunk the corpus files (for citations and
+  BM25), but embed no chunk. If the files changed since `index`, they exit with code 2 and ask for
+  `index` to be run again. An unreachable database is also exit code 2, and a 503
+  (`vector_store_unavailable`) once `serve` is running.
+- BM25 stays in memory, rebuilt from the chunks at start; `--retriever bm25` never opens the
+  database. `evaluate` always uses the exact in-memory store (recorded benchmark rows stay
+  comparable) and says so when the backend is `pgvector`.
+- Chunk ids hash the absolute source path, so a corpus moved to another folder is indexed again.
 
 ## Evaluating retrieval
 
@@ -465,14 +507,15 @@ src/rag_system/
   ingestion/       loaders, registry, normalization, file and directory ingest
   chunking/        Chunker protocol, strategies, factory
   embeddings/      Embedder protocol, hashing and OpenAI-compatible providers, factory
-  storage/         VectorStore protocol, exact in-memory store, pgvector store
+  storage/         VectorStore protocol, exact in-memory store, pgvector store, build_store
   retrieval/       Retriever protocol, dense, BM25 and hybrid (RRF) retrievers
   reranking/       Reranker protocol, lexical-coverage baseline, RerankingRetriever, factory
   evaluation/      metrics, JSONL datasets, retrieval evaluation report, experiment records,
                    answer scoring
   generation/      ChatModel protocol, OpenAI-compatible chat client, scripted test double,
                    context assembly, prompt, citation parsing, generate_answer
-  corpus_index.py  a corpus folder ingested, chunked and indexed in one step
+  corpus_index.py  a corpus folder ingested, chunked and indexed in one step; index_corpus fills
+                   a persistent collection once
   api/             FastAPI app, request/response schemas, error mapping, request middleware
   observability.py JSON log formatter and request id
   cli.py           argparse CLI
@@ -489,5 +532,8 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0006-driftwood-v2-benchmark.md` for the second benchmark version,
 `docs/adr/0007-generation-and-citations.md` for generation and citations,
 `docs/adr/0008-reranking.md` for reranking,
-`docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging and
-`docs/adr/0010-answer-evaluation.md` for answer evaluation.
+`docs/adr/0009-http-api-and-structured-logging.md` for the HTTP API and logging,
+`docs/adr/0010-answer-evaluation.md` for answer evaluation,
+`docs/adr/0011-machine-independent-tie-order.md` for the tie order,
+`docs/adr/0012-pgvector-store.md` for the pgvector store and
+`docs/adr/0013-persistent-index.md` for indexing a corpus into it once.
