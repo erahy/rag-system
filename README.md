@@ -394,9 +394,16 @@ queries whose evidence was missing from it (a retrieval miss, where declining is
 
 These scores say whether an answer cites the right passages, not whether its wording is correct.
 A mean covers only the answers a score is defined for, so read it with the `cited`, `uncited` and
-`declined` counts. A query whose request fails is listed and the run goes on (exit code 1); three
-failed requests in a row end it. There are no results to show yet: no live model has been run in
-this repository.
+`declined` counts. A query whose request fails is listed and the run goes on (exit code 1). Three
+failed requests in a row end it, as does a lost vector store, embedding or rerank server; what was
+scored until then is still printed and written, marked `PARTIAL` (exit code 1, or 2 when nothing had
+been scored because the chat server or the database could not be reached).
+
+The report also records what it was measured on: content fingerprints of the corpus and the dataset
+(the same ones as in the retrieval records), chunking, retrieval, reranking and embedding settings.
+`AnswerReport.comparable_with` uses them: two reports are comparable when both runs are complete and
+used the same corpus and dataset. See `docs/adr/0015-answer-report-provenance.md`. There are no
+results to show yet: no live model has been run in this repository.
 
 ## Benchmark: the Driftwood set
 

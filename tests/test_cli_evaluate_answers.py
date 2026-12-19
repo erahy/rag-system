@@ -63,6 +63,15 @@ def test_scores_the_whole_benchmark_and_writes_the_report(
     ]
     assert report.overall.citation_precision == pytest.approx(bm25.mean["precision@1"])
     assert report.overall.evidence_coverage == pytest.approx(bm25.mean["recall@1"])
+    assert report.stopped is None
+    assert report.run is not None
+    assert (report.run.corpus.sha256, report.run.dataset.sha256, report.run.chunks) == (
+        bm25.corpus.sha256,
+        bm25.dataset.sha256,
+        bm25.chunks,
+    )
+    assert report.run.retrieval == bm25.retrieval
+    assert report.run.embedding is None
     assert "citation_precision" in out
     assert str(CORPUS.resolve().as_posix()) not in output.read_text(encoding="utf-8")
 
@@ -82,6 +91,29 @@ def test_unreachable_server_exits_2_after_three_queries(monkeypatch: pytest.Monk
     assert out == ""
     assert "could not reach the chat model server" in err
     assert model.calls == 3
+
+
+def test_a_server_lost_part_way_still_writes_the_scores_so_far(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    model = RepeatingChatModel(ChatProviderError("connection refused"), first="See [1].")
+    use_model(monkeypatch, model)
+    output = tmp_path / "report.json"
+
+    code, out, err = run(
+        str(CORPUS), str(DATASET), "--retriever", "hybrid", "--output", str(output)
+    )
+
+    assert code == EXIT_FAILURES, "2 would mean that nothing was run"
+    assert model.calls == 4
+    assert "PARTIAL: stopped after 4 of 31 queries" in out
+    assert "could not reach the chat model server" in err
+    report = AnswerReport.model_validate_json(output.read_text(encoding="utf-8"))
+    assert report.stopped == "ChatProviderError: connection refused"
+    assert (report.overall.cited, report.overall.failed) == (1, 3)
+    assert report.run is not None
+    assert report.run.embedding is not None
+    assert report.run.embedding.model_name.startswith("hashing")
 
 
 def test_no_model_configured_exits_2() -> None:

@@ -8,7 +8,8 @@
   from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
   numbered citations.
 - ``python -m rag_system evaluate-answers <corpus> <dataset>``: ask the chat model every query of
-  a judged dataset and score the citations against the judged evidence.
+  a judged dataset and score the citations against the judged evidence. A run that loses its server
+  part-way still prints and writes what it scored, marked as partial.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
   and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
 - ``python -m rag_system index <corpus>``: embed a corpus into the pgvector collection that
@@ -21,12 +22,14 @@ import io
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TextIO
 
 import uvicorn
 from pydantic import ValidationError
 
+from rag_system import __version__
 from rag_system.api import create_app
 from rag_system.chunking import build_chunker
 from rag_system.config import (
@@ -53,13 +56,22 @@ from rag_system.embeddings import Embedder, build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
     AnswerReport,
+    AnswerRun,
+    AnswerRunError,
+    AnswerRunStoppedError,
     DatasetError,
+    EvalQuery,
     ExperimentError,
     ExperimentRecord,
     append_record,
     evaluate_answers,
     load_dataset,
     run_experiment,
+)
+from rag_system.evaluation.experiment import (
+    CorpusFingerprint,
+    DatasetFingerprint,
+    EmbeddingDescription,
 )
 from rag_system.evaluation.retrieval import DEFAULT_K_VALUES
 from rag_system.generation import (
@@ -423,6 +435,9 @@ class _Answering:
     index: CorpusIndex
     chat_model: ChatModel
     generation: GenerationSettings
+    chunking: ChunkingSettings
+    retrieval: RetrievalSettings
+    reranking: RerankingSettings | None
     embedder: Embedder | None
     store: VectorStore | None
 
@@ -470,7 +485,9 @@ def _prepare_answering(args: argparse.Namespace, err: TextIO) -> _Answering | in
             _close(chat_model, embedder, store)
     if not isinstance(index, CorpusIndex):
         return EXIT_USAGE if index is None else index
-    return _Answering(index, chat_model, generation, embedder, store)
+    return _Answering(
+        index, chat_model, generation, chunking, retrieval, reranking, embedder, store
+    )
 
 
 def _report_answering_error(
@@ -536,6 +553,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     ready = _prepare_answering(args, err)
     if isinstance(ready, int):
         return ready
+    stopped_by: AnswerRunError | None = None
     try:
         report = evaluate_answers(
             dataset,
@@ -544,11 +562,12 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
             ready.index.documents,
             ready.generation,
             source_root=args.corpus,
+            run=_describe_answer_run(args, ready, dataset),
         )
-    except (GenerationError, EmbeddingError, RerankingError) as exc:
-        return _report_answering_error(exc, err)
-    except StorageError as exc:
-        return _report_storage_error(exc, args.corpus, err)
+    except AnswerRunStoppedError as exc:
+        report, stopped_by = exc.report, exc.error
+    except (GenerationError, EmbeddingError, RerankingError, StorageError) as exc:
+        return _report_run_error(exc, args.corpus, err)
     finally:
         _close(ready.chat_model, ready.embedder, ready.store, ready.index.retriever)
 
@@ -557,7 +576,37 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {output}", file=out)
+    if stopped_by is not None:
+        _report_run_error(stopped_by, args.corpus, err)
+        return EXIT_FAILURES
     return EXIT_FAILURES if report.overall.failed else EXIT_OK
+
+
+def _report_run_error(
+    error: GenerationError | EmbeddingError | RerankingError | StorageError,
+    corpus: Path,
+    err: TextIO,
+) -> int:
+    if isinstance(error, StorageError):
+        return _report_storage_error(error, corpus, err)
+    return _report_answering_error(error, err)
+
+
+def _describe_answer_run(
+    args: argparse.Namespace, ready: _Answering, dataset: Sequence[EvalQuery]
+) -> AnswerRun:
+    embedder = ready.embedder
+    return AnswerRun(
+        recorded_at=datetime.now(UTC).replace(microsecond=0),
+        rag_system_version=__version__,
+        corpus=CorpusFingerprint.of(args.corpus, list(ready.index.documents.values())),
+        dataset=DatasetFingerprint.of(args.dataset, dataset),
+        chunking=ready.chunking,
+        retrieval=ready.retrieval,
+        reranking=ready.reranking,
+        embedding=EmbeddingDescription.of(embedder) if embedder is not None else None,
+        chunks=ready.index.chunk_count,
+    )
 
 
 def _print_answer_report(report: AnswerReport, out: TextIO) -> None:

@@ -25,6 +25,7 @@ import json
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -60,6 +61,14 @@ class CorpusFingerprint(BaseModel):
     documents: int
     sha256: str
 
+    @classmethod
+    def of(cls, root: Path, documents: Sequence[Document]) -> Self:
+        return cls(
+            path=_display_path(root),
+            documents=len(documents),
+            sha256=corpus_fingerprint(root, documents),
+        )
+
 
 class DatasetFingerprint(BaseModel):
     model_config = ConfigDict(frozen=True)
@@ -67,6 +76,12 @@ class DatasetFingerprint(BaseModel):
     path: str
     queries: int
     sha256: str
+
+    @classmethod
+    def of(cls, path: Path, dataset: Sequence[EvalQuery]) -> Self:
+        return cls(
+            path=_display_path(path), queries=len(dataset), sha256=dataset_fingerprint(dataset)
+        )
 
 
 class EmbeddingDescription(BaseModel):
@@ -76,6 +91,10 @@ class EmbeddingDescription(BaseModel):
 
     model_name: str
     dimensions: int
+
+    @classmethod
+    def of(cls, embedder: Embedder) -> Self:
+        return cls(model_name=embedder.model_name, dimensions=embedder.dimensions)
 
 
 class ExperimentRecord(BaseModel):
@@ -184,7 +203,7 @@ def run_experiment(
         if isinstance(retriever, RerankingRetriever):
             retriever.close()
     embedding = (
-        EmbeddingDescription(model_name=embedder.model_name, dimensions=embedder.dimensions)
+        EmbeddingDescription.of(embedder)
         if embedder is not None and retrieval.uses_embeddings
         else None
     )
@@ -193,16 +212,8 @@ def run_experiment(
         recorded_at=datetime.now(UTC).replace(microsecond=0),
         rag_system_version=__version__,
         retriever=report.retriever,
-        corpus=CorpusFingerprint(
-            path=_display_path(corpus_dir),
-            documents=len(ingested.documents),
-            sha256=corpus_fingerprint(corpus_dir, ingested.documents),
-        ),
-        dataset=DatasetFingerprint(
-            path=_display_path(dataset_path),
-            queries=len(dataset),
-            sha256=dataset_fingerprint(dataset),
-        ),
+        corpus=CorpusFingerprint.of(corpus_dir, ingested.documents),
+        dataset=DatasetFingerprint.of(dataset_path, dataset),
         chunking=chunking,
         retrieval=retrieval,
         reranking=reranking,

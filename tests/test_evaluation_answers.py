@@ -1,11 +1,20 @@
 """Answer evaluation. Replies are scripted, so these tests check the scoring, not a model."""
 
 from collections.abc import Sequence
+from datetime import UTC, datetime
+from pathlib import Path
 
 import pytest
 
-from rag_system.config import GenerationSettings
-from rag_system.evaluation import AnswerReport, EvalQuery, evaluate_answers
+from rag_system.config import ChunkingSettings, GenerationSettings, RetrievalSettings
+from rag_system.evaluation import (
+    AnswerReport,
+    AnswerRun,
+    AnswerRunStoppedError,
+    EvalQuery,
+    evaluate_answers,
+)
+from rag_system.evaluation.experiment import CorpusFingerprint, DatasetFingerprint
 from rag_system.generation import (
     INSUFFICIENT_CONTEXT_ANSWER,
     ChatMessage,
@@ -15,7 +24,7 @@ from rag_system.generation import (
     ScriptExhaustedError,
 )
 from rag_system.models import Chunk, Document
-from rag_system.storage import MetadataFilter, SearchHit
+from rag_system.storage import MetadataFilter, SearchHit, StorageUnavailableError
 
 TEXTS = (
     "Workers hold a lease on each job.",
@@ -69,7 +78,11 @@ class FlakyChatModel:
 
 
 def evaluate(
-    dataset: Sequence[EvalQuery], replies: Sequence[str | Exception], *, top_k: int = 3
+    dataset: Sequence[EvalQuery],
+    replies: Sequence[str | Exception],
+    *,
+    top_k: int = 3,
+    run: AnswerRun | None = None,
 ) -> AnswerReport:
     return evaluate_answers(
         dataset,
@@ -77,6 +90,7 @@ def evaluate(
         FlakyChatModel(replies),
         {document.id: document for document in DOCUMENTS},
         GenerationSettings(top_k=top_k),
+        run=run,
     )
 
 
@@ -161,11 +175,87 @@ def test_one_timeout_does_not_end_the_run() -> None:
     assert [scored.outcome for scored in report.queries] == ["failed", "cited"]
 
 
-def test_three_provider_errors_in_a_row_end_the_run() -> None:
-    dataset = [LEASE.model_copy(update={"id": str(i)}) for i in range(6)]
-    down = [ChatProviderError(f"refused {i}") for i in range(5)]
+def many(count: int) -> list[EvalQuery]:
+    return [LEASE.model_copy(update={"id": str(i)}) for i in range(count)]
+
+
+def test_three_provider_errors_in_a_row_end_the_run_and_keep_what_was_scored() -> None:
+    down = [ChatProviderError(f"refused {i}") for i in range(3)]
+    with pytest.raises(AnswerRunStoppedError) as raised:
+        evaluate(many(6), ["Fine [1].", *down, "Never asked [1]."])
+    assert raised.value.error is down[2]
+    report = raised.value.report
+    assert report.stopped == "ChatProviderError: refused 2"
+    assert [scored.outcome for scored in report.queries] == ["cited", "failed", "failed", "failed"]
+    assert report.overall.evidence_coverage == 0.5
+    assert "PARTIAL: stopped after 4 queries" in report.summary()
+
+
+def test_three_provider_errors_before_any_answer_raise_the_error_itself() -> None:
+    down = [ChatProviderError(f"refused {i}") for i in range(3)]
     with pytest.raises(ChatProviderError, match="refused 2"):
-        evaluate(dataset, ["Fine [1].", *down[:3], "Never asked [1]."])
+        evaluate(many(6), down)
+
+
+class LostStoreRetriever(FixedRetriever):
+    """Test double: the store goes away after ``working`` queries."""
+
+    def __init__(self, working: int) -> None:
+        self.working = working
+
+    def retrieve(self, query: str, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
+        if self.working == 0:
+            raise StorageUnavailableError("connection lost")
+        self.working -= 1
+        return super().retrieve(query, k, where)
+
+
+@pytest.mark.parametrize("working", [0, 2])
+def test_a_lost_vector_store_ends_the_run_at_once(working: int) -> None:
+    with pytest.raises((AnswerRunStoppedError, StorageUnavailableError)) as raised:
+        evaluate_answers(
+            many(4),
+            LostStoreRetriever(working),
+            FlakyChatModel(["Fine [1]."] * 4),
+            {document.id: document for document in DOCUMENTS},
+            GenerationSettings(),
+        )
+    if working == 0:
+        assert isinstance(raised.value, StorageUnavailableError)
+    else:
+        assert isinstance(raised.value, AnswerRunStoppedError)
+        assert raised.value.report.overall.cited == 2
+        assert raised.value.report.overall.failed == 0
+
+
+def described(corpus: str = "c", dataset: str = "d") -> AnswerRun:
+    return AnswerRun(
+        recorded_at=datetime(2026, 12, 19, tzinfo=UTC),
+        rag_system_version="0",
+        corpus=CorpusFingerprint(path="corpus", documents=3, sha256=corpus),
+        dataset=DatasetFingerprint.of(Path("queries.jsonl"), [LEASE]).model_copy(
+            update={"sha256": dataset}
+        ),
+        chunking=ChunkingSettings(),
+        retrieval=RetrievalSettings(),
+        chunks=3,
+    )
+
+
+def test_reports_are_comparable_only_on_the_same_corpus_and_dataset() -> None:
+    report = evaluate([LEASE], ["A lease [1]."], run=described())
+    other_settings = evaluate([LEASE], ["A lease [2]."], top_k=2, run=described())
+    assert report.comparable_with(other_settings)
+    for run in (described(corpus="x"), described(dataset="x"), None):
+        assert not report.comparable_with(evaluate([LEASE], ["A lease [1]."], run=run))
+
+
+def test_a_partial_report_is_not_comparable() -> None:
+    report = evaluate([LEASE], ["A lease [1]."], run=described())
+    with pytest.raises(AnswerRunStoppedError) as raised:
+        evaluate(many(4), ["Fine [1].", *[ChatProviderError("down")] * 3], run=described())
+    assert not report.comparable_with(raised.value.report)
+    assert not raised.value.report.comparable_with(report)
 
 
 def test_provider_errors_for_every_query_raise_instead_of_reporting_nothing() -> None:

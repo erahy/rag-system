@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-18 (session 14)
+Last updated: 2026-12-19 (session 15)
 
 ## Objective
 
@@ -43,7 +43,8 @@ src/rag_system/
                    (run_experiment -> ExperimentRecord with corpus/dataset fingerprints and
                    retrieval and reranking settings, schema v3; v1/v2 records still load and replay;
                    append/load JSONL); answers.py (evaluate_answers -> AnswerReport: citations scored
-                   against judged evidence, no judge model)
+                   against judged evidence, no judge model; AnswerRun with corpus / dataset
+                   fingerprints and settings; AnswerRunStoppedError keeps a partial report)
   generation/      ChatModel protocol (sync), OpenAICompatibleChatModel (httpx, retries, strict
                    response checks incl. finish_reason=length), ScriptedChatModel (deterministic
                    test double, not an LLM), assemble_context (rank-numbered passages under a
@@ -85,7 +86,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets, `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0014, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0015, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -197,13 +198,20 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   experiment records. The retry loop that the embedding and chat clients each had is now one
   `RetryingPost` in `_http.py`. ADR 0014.
 
+- 2026-12-19 (session 15): answer reports record what they were measured on (`AnswerRun`: the corpus and
+  dataset fingerprints of the retrieval records, chunking, retrieval, reranking, embedding, chunks,
+  version) and `AnswerReport.comparable_with` refuses other content and partial runs. A run that loses
+  its chat, embedding or rerank server or its database after at least one scored answer raises
+  `AnswerRunStoppedError` with the report so far; `evaluate-answers` prints and writes it as `PARTIAL`
+  and exits 1. 6 new test cases, ADR 0015. The fingerprint models are built by one `of()` constructor
+  each, shared with `run_experiment`; recorded benchmark rows are unchanged.
+
 ## Remaining tasks
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
 - An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
   `evaluate`; a way to drop or rebuild a collection from the CLI; document-level metadata filters.
-- Judged groundedness and relevance of answers (needs a judge model); corpus and dataset
-  fingerprints in the answer report.
+- Judged groundedness and relevance of answers (needs a judge model).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
 
@@ -213,8 +221,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   between machines and folders.
 - Answer evaluation scores citations, not wording: a false sentence citing the right passage scores
   full marks, and evidence the dataset does not list lowers citation precision. It has only scored
-  scripted replies. The report has no corpus or dataset fingerprint, and a run that stops on provider
-  errors loses the answers it had.
+  scripted replies. A partial report cannot be resumed, and Ctrl+C still loses the answers.
 
 - HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); with
   the memory backend the index is rebuilt on every start (the pgvector backend reuses the stored
@@ -286,6 +293,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-19 (session 15): `pytest` 710 passed and 26 skipped (the pgvector tests: Docker Desktop was not
+running, so they did not run locally; CI runs them on every push); ruff, ruff format, mypy (64 source files) clean. The
+benchmark replay test passes, so every recorded row is unchanged. No live model run.
 
 2026-12-18 (session 14): `pytest` 730 passed with `PGVECTOR_TEST_DSN` set (pgvector container), 704
 passed and 26 skipped without it; ruff, ruff format, mypy (64 source files) clean. The reranker ran
@@ -398,13 +409,16 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 1. A Dockerfile for `serve` (Docker runs on this PC when the user has Docker Desktop open).
 2. Live `ask` and `evaluate-answers` runs against Ollama once a model server exists here (user
-   action); add corpus and dataset fingerprints to the answer report before recording the result.
+   action); the answer report now holds what a recorded result needs.
 3. Recorded rows for a reranking model (`--reranker http`) and a semantic embedder, compared with
    the lexical rows, once a server for them runs here.
 4. An HNSW index measured against exact search on a pgvector collection, then ingestion over HTTP
    into the persistent store (`index` logic behind an endpoint).
 
 ## Exact next step
+
+(Carried over from session 14: Docker Desktop was not running on 2026-12-19, and an image that nobody
+has built is not worth committing.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

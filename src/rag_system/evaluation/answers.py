@@ -3,17 +3,33 @@
 Every dataset query is answered once and its citations are compared with the query's judged
 evidence passages. This measures whether an answer points at the right passages, not whether its
 wording is correct: a wrong sentence citing the right passage scores full marks.
+
+A report can carry an :class:`AnswerRun` (corpus and dataset fingerprints and the retrieval setup),
+so two reports can be checked for comparability before their scores are compared. A run stopped by
+a server that went away raises :class:`AnswerRunStoppedError` with the report of what was scored.
 """
 
 from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime
 from pathlib import Path
 from statistics import fmean
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rag_system.config import GenerationSettings
+from rag_system.config import (
+    ChunkingSettings,
+    GenerationSettings,
+    RerankingSettings,
+    RetrievalSettings,
+)
+from rag_system.embeddings import EmbeddingError
 from rag_system.evaluation.dataset import EvalQuery
+from rag_system.evaluation.experiment import (
+    CorpusFingerprint,
+    DatasetFingerprint,
+    EmbeddingDescription,
+)
 from rag_system.generation import (
     Answer,
     ChatModel,
@@ -22,10 +38,15 @@ from rag_system.generation import (
     generate_answer,
 )
 from rag_system.models import Document
+from rag_system.reranking import RerankingError
 from rag_system.retrieval.base import Retriever
+from rag_system.storage import StorageError
 
 MAX_CONSECUTIVE_PROVIDER_ERRORS = 3
 """Provider errors in a row that end a run: the server is down, not slow on one question."""
+
+type AnswerRunError = ChatProviderError | EmbeddingError | RerankingError | StorageError
+"""What can end a run before its last query."""
 
 Outcome = Literal["cited", "uncited", "declined", "failed"]
 
@@ -79,12 +100,40 @@ class AnswerGroup(BaseModel):
     invalid_marker_share: float | None
 
 
-class AnswerReport(BaseModel):
-    """Scores for a whole dataset. Failed queries are counted in ``overall`` only, because the
-    context they would have been given is unknown."""
+class AnswerRun(BaseModel):
+    """What a report was measured on. No URLs, keys or absolute paths, so it can be committed."""
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
+    recorded_at: datetime
+    rag_system_version: str
+    corpus: CorpusFingerprint
+    dataset: DatasetFingerprint
+    chunking: ChunkingSettings
+    retrieval: RetrievalSettings
+    reranking: RerankingSettings | None = Field(
+        default=None, description="None when the retriever's results were not reranked."
+    )
+    embedding: EmbeddingDescription | None = Field(
+        default=None, description="None when the retriever uses no embeddings (BM25)."
+    )
+    chunks: int
+
+
+class AnswerReport(BaseModel):
+    """Scores for a dataset. Failed queries are counted in ``overall`` only, because the context
+    they would have been given is unknown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    run: AnswerRun | None = Field(
+        default=None, description="None when the caller did not describe the run."
+    )
+    stopped: str | None = Field(
+        default=None,
+        description="The error that ended the run early; ``queries`` then covers only the first "
+        "part of the dataset. None for a complete run.",
+    )
     model: str
     retriever: str
     top_k: int
@@ -94,6 +143,20 @@ class AnswerReport(BaseModel):
     evidence_in_context: AnswerGroup
     evidence_missing: AnswerGroup
     queries: tuple[AnswerEvaluation, ...]
+
+    def comparable_with(self, other: "AnswerReport") -> bool:
+        """Both runs are complete and used the same corpus and dataset content.
+
+        Models and settings may differ: they are what a comparison is about.
+        """
+        return (
+            self.run is not None
+            and other.run is not None
+            and self.stopped is None
+            and other.stopped is None
+            and self.run.corpus.sha256 == other.run.corpus.sha256
+            and self.run.dataset.sha256 == other.run.dataset.sha256
+        )
 
     def summary(self) -> str:
         """A fixed-width table: one row per count or mean, one column per group."""
@@ -106,7 +169,25 @@ class AnswerReport(BaseModel):
         for name in ("queries", "cited", "uncited", "declined", "failed", *_MEANS):
             first, second, third = (_cell(getattr(group, name)) for group in groups)
             lines.append(f"  {name:<22}{first:>10}{second:>12}{third:>10}")
+        if self.stopped is not None:
+            total = "" if self.run is None else f" of {self.run.dataset.queries}"
+            lines.append(
+                f"  PARTIAL: stopped after {len(self.queries)}{total} queries; "
+                "not a score for the dataset"
+            )
         return "\n".join(lines)
+
+
+class AnswerRunStoppedError(Exception):
+    """A run ended before the last query, after at least one answer was scored.
+
+    ``report`` holds what was scored, with ``stopped`` set; ``error`` is the error that ended it.
+    """
+
+    def __init__(self, report: AnswerReport, error: AnswerRunError) -> None:
+        super().__init__(f"stopped after {len(report.queries)} queries: {error}")
+        self.report = report
+        self.error = error
 
 
 def evaluate_answers(
@@ -117,20 +198,43 @@ def evaluate_answers(
     settings: GenerationSettings,
     *,
     source_root: Path | None = None,
+    run: AnswerRun | None = None,
 ) -> AnswerReport:
     """Answer and score every query, in order.
 
     A query whose request fails or whose reply is unusable is recorded as ``failed`` and the run
-    goes on, so one timeout does not waste a long run.
+    goes on, so one timeout does not waste a long run. ``MAX_CONSECUTIVE_PROVIDER_ERRORS`` provider
+    errors in a row, or any embedding, reranking or storage error, end it. ``run`` is copied into
+    the report.
 
     Raises:
         ValueError: ``dataset`` is empty.
-        ChatProviderError: the last of ``MAX_CONSECUTIVE_PROVIDER_ERRORS`` provider errors in a
-            row, or of a run in which every request failed that way.
+        AnswerRunStoppedError: such an error ended the run after at least one scored answer.
+        ChatProviderError, EmbeddingError, RerankingError, StorageError: the same, when no answer
+            had been scored; also when every request of a short dataset failed.
     """
     if not dataset:
         raise ValueError("dataset must not be empty")
     evaluations: list[AnswerEvaluation] = []
+
+    def report(stopped: Exception | None = None) -> AnswerReport:
+        return AnswerReport(
+            run=run,
+            stopped=None if stopped is None else f"{type(stopped).__name__}: {stopped}",
+            model=chat_model.model_name,
+            retriever=retriever.name,
+            top_k=settings.top_k,
+            context_char_budget=settings.context_char_budget,
+            temperature=settings.temperature,
+            overall=_group(evaluations, lambda _: True),
+            evidence_in_context=_group(evaluations, lambda e: e.evidence_in_context is True),
+            evidence_missing=_group(evaluations, lambda e: e.evidence_in_context is False),
+            queries=tuple(evaluations),
+        )
+
+    def scored_any() -> bool:
+        return any(evaluation.outcome != "failed" for evaluation in evaluations)
+
     provider_errors = 0
     for query in dataset:
         try:
@@ -139,26 +243,22 @@ def evaluate_answers(
             )
         except ChatProviderError as error:
             provider_errors += 1
-            if provider_errors in (MAX_CONSECUTIVE_PROVIDER_ERRORS, len(dataset)):
-                raise
             evaluations.append(_failed(query, error))
+            if provider_errors in (MAX_CONSECUTIVE_PROVIDER_ERRORS, len(dataset)):
+                if scored_any():
+                    raise AnswerRunStoppedError(report(error), error) from error
+                raise
         except ChatResponseError as error:
             provider_errors = 0
             evaluations.append(_failed(query, error))
+        except (EmbeddingError, RerankingError, StorageError) as error:
+            if scored_any():
+                raise AnswerRunStoppedError(report(error), error) from error
+            raise
         else:
             provider_errors = 0
             evaluations.append(score_answer(query, answer))
-    return AnswerReport(
-        model=chat_model.model_name,
-        retriever=retriever.name,
-        top_k=settings.top_k,
-        context_char_budget=settings.context_char_budget,
-        temperature=settings.temperature,
-        overall=_group(evaluations, lambda _: True),
-        evidence_in_context=_group(evaluations, lambda e: e.evidence_in_context is True),
-        evidence_missing=_group(evaluations, lambda e: e.evidence_in_context is False),
-        queries=tuple(evaluations),
-    )
+    return report()
 
 
 def score_answer(query: EvalQuery, answer: Answer) -> AnswerEvaluation:

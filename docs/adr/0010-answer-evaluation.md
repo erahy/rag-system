@@ -54,3 +54,5 @@ committed until a real model has produced one.
   dataset fingerprints that retrieval records have. Those are needed before results are compared
   across versions of a benchmark.
 - A run that stops on provider errors loses the answers it already had.
+
+Both points were changed by ADR 0015 on 2026-12-19.
