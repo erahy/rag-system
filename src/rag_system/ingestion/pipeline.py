@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from rag_system.ingestion.errors import DocumentLoadError, EmptyDocumentError, IngestionError
-from rag_system.ingestion.normalize import normalize_text
+from rag_system.ingestion.normalize import normalize_pages, normalize_text
 from rag_system.ingestion.registry import LoaderRegistry, default_registry
 from rag_system.models import Document
 
@@ -39,7 +39,11 @@ def load_document(path: Path, registry: LoaderRegistry | None = None) -> Documen
         raise DocumentLoadError(path, "not a file")
     loader = registry.loader_for(path)
     extracted = loader.load(path)
-    text = normalize_text(extracted.text)
+    page_starts: tuple[int, ...] = ()
+    if extracted.pages:
+        text, page_starts = normalize_pages(extracted.pages)
+    else:
+        text = normalize_text(extracted.text)
     if not text:
         raise EmptyDocumentError(path)
     return Document.create(
@@ -47,6 +51,7 @@ def load_document(path: Path, registry: LoaderRegistry | None = None) -> Documen
         media_type=loader.media_type,
         text=text,
         metadata=extracted.metadata,
+        page_starts=page_starts,
     )
 
 

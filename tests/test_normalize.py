@@ -4,6 +4,7 @@ from rag_system.ingestion.normalize import (
     collapse_blank_lines,
     collapse_spaces,
     normalize_line_endings,
+    normalize_pages,
     normalize_text,
     normalize_unicode,
     strip_control_chars,
@@ -72,3 +73,25 @@ def test_normalize_text_of_blank_input_is_empty(raw: str) -> None:
 def test_normalize_text_is_idempotent(raw: str) -> None:
     once = normalize_text(raw)
     assert normalize_text(once) == once
+
+
+@pytest.mark.parametrize(
+    ("pages", "text", "starts"),
+    [
+        (["one", "two"], "one\n\ntwo", (0, 5)),
+        (["one  \n\n\n", "\r\n\r\ntwo\x00"], "one\n\ntwo", (0, 5)),
+        (["one", "    indented\ntwo"], "one\n\n    indented\ntwo", (0, 5)),
+        (["  one", "two "], "one\n\ntwo", (0, 5)),
+        (["", " \n ", "three"], "three", (0, 0, 0)),
+        (["one", "", "three"], "one\n\nthree", (0, 5, 5)),
+        (["one", "two", "", " "], "one\n\ntwo", (0, 5, 8, 8)),
+        (["", "\n"], "", (0, 0)),
+        ([], "", ()),
+    ],
+)
+def test_normalize_pages_says_where_each_page_starts(
+    pages: list[str], text: str, starts: tuple[int, ...]
+) -> None:
+    assert normalize_pages(pages) == (text, starts)
+    # The same text as without page tracking, so document and chunk ids stay what they were.
+    assert normalize_text("\n\n".join(pages)) == text

@@ -95,6 +95,7 @@ def create_app(
                     source=citation.label,
                     start=citation.start,
                     end=citation.end,
+                    pages=citation.pages,
                 )
                 for citation in answer.citations
             ],
@@ -122,6 +123,7 @@ def _passage(passage: ContextPassage) -> Passage:
         title=passage.title,
         start=chunk.start,
         end=chunk.end,
+        pages=passage.pages,
         text=chunk.text,
         metadata=chunk.metadata,
     )

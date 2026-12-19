@@ -10,8 +10,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   (`RAG_` prefix) or a `.env` file, validated on load.
 - **Domain models** (`rag_system.models`): `Document` and `Chunk` with deterministic ids.
   Every chunk stores exact character offsets into its document's normalized text
-  (`document.text[chunk.start:chunk.end] == chunk.text`), which later stages will use
-  for citations.
+  (`document.text[chunk.start:chunk.end] == chunk.text`), which citations point to. For PDFs,
+  `document.pages_of(start, end)` gives the pages of any span.
 - **Ingestion** (`rag_system.ingestion`): loaders for `.txt`, `.md`/`.markdown`,
   `.html`/`.htm` and `.pdf`, chosen by file extension through a small registry, plus
   pure text-normalization functions. Ingesting a directory collects per-file failures
@@ -105,7 +105,7 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   chunks, numbers them `[1]..[n]` within a character budget (lower-ranked passages that do not
   fit are dropped and reported), asks the model to answer only from them with `[n]` markers or
   reply "I don't know based on the provided context.", and maps every marker back to the chunk's
-  document and exact character span. Out-of-range markers and answers without citations are
+  document, exact character span and, for PDFs, its pages. Out-of-range markers and answers without citations are
   reported, not hidden. `ScriptedChatModel` is a deterministic test double that replays canned
   replies; it is not a language model. See `docs/adr/0007-generation-and-citations.md`.
 - **Answer evaluation** (`rag_system.evaluation.answers`): asks the chat model every query of a
@@ -232,7 +232,8 @@ $env:RAG_GENERATION__MODEL = "llama3.1:8b"
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --reranker lexical_coverage --rerank-depth 20
 ```
 
-`ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`)
+`ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`,
+with `page 3` or `pages 3-4` after the source for a PDF)
 and warnings for markers that name no passage, answers without citations, and passages dropped
 over the budget. It exits with code 2 and a one-line message when no chat model is configured
 or its server cannot be reached, and with code 1 when the server answers with an error.
@@ -286,7 +287,7 @@ Interactive API documentation is at `/docs`.
 | Endpoint | Body | Returns |
 | --- | --- | --- |
 | `GET /health` | | Document and chunk counts, skipped files, retriever, configured chat model |
-| `POST /search` | `query`, `top_k` (1 to 50, default 5), `filters` | Ranked chunks with source, offsets, text and score |
+| `POST /search` | `query`, `top_k` (1 to 50, default 5), `filters` | Ranked chunks with source, offsets, PDF pages, text and score |
 | `POST /ask` | `question`, `top_k` (default `RAG_GENERATION__TOP_K`), `filters` | Answer, resolved citations, invalid markers and the passages shown to the model |
 
 ```powershell
@@ -553,5 +554,7 @@ See `docs/adr/0001-architecture-and-module-boundaries.md` for the module boundar
 `docs/adr/0010-answer-evaluation.md` for answer evaluation,
 `docs/adr/0011-machine-independent-tie-order.md` for the tie order,
 `docs/adr/0012-pgvector-store.md` for the pgvector store,
-`docs/adr/0013-persistent-index.md` for indexing a corpus into it once and
-`docs/adr/0014-http-reranker.md` for the model-backed reranker.
+`docs/adr/0013-persistent-index.md` for indexing a corpus into it once,
+`docs/adr/0014-http-reranker.md` for the model-backed reranker,
+`docs/adr/0015-answer-report-provenance.md` for what an answer report records and
+`docs/adr/0016-pdf-pages-in-citations.md` for page numbers.

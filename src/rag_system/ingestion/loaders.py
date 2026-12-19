@@ -18,8 +18,12 @@ from rag_system.models import Metadata
 
 @dataclass(frozen=True)
 class ExtractedText:
+    """What a loader read. ``pages`` is set only for formats with pages: ``text`` page by page,
+    empty pages included, so positions in the tuple are page numbers."""
+
     text: str
     metadata: Metadata = field(default_factory=dict)
+    pages: tuple[str, ...] = ()
 
 
 class Loader(Protocol):
@@ -201,4 +205,4 @@ class PdfLoader:
         metadata: Metadata = {"page_count": len(pages)}
         if info_title and info_title.strip():
             metadata["title"] = info_title.strip()
-        return ExtractedText("\n\n".join(pages), metadata)
+        return ExtractedText("\n\n".join(pages), metadata, tuple(pages))

@@ -1,6 +1,8 @@
 """Core domain models shared by every pipeline stage."""
 
 import hashlib
+from bisect import bisect_right
+from itertools import pairwise
 from typing import Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -27,8 +29,32 @@ def chunk_id(doc_id: str, start: int, end: int) -> str:
     return _digest(f"chunk\x00{doc_id}\x00{start}\x00{end}")[:_ID_LENGTH]
 
 
+class PageRange(BaseModel):
+    """1-based physical pages, both ends included (not the numbers printed on the pages)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    first: int = Field(ge=1)
+    last: int = Field(ge=1)
+
+    @model_validator(mode="after")
+    def _ordered(self) -> Self:
+        if self.last < self.first:
+            raise ValueError("last must not be before first")
+        return self
+
+    def __str__(self) -> str:
+        if self.first == self.last:
+            return f"page {self.first}"
+        return f"pages {self.first}-{self.last}"
+
+
 class Document(BaseModel):
-    """A loaded source file. ``text`` is the normalized text every chunk offset refers to."""
+    """A loaded source file. ``text`` is the normalized text every chunk offset refers to.
+
+    ``page_starts[i]`` is the offset in ``text`` where page ``i + 1`` begins; it is empty for
+    formats without pages. A page without text starts where the next one does.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -38,6 +64,7 @@ class Document(BaseModel):
     content_hash: str
     text: str
     metadata: Metadata = Field(default_factory=dict)
+    page_starts: tuple[int, ...] = ()
 
     @classmethod
     def create(
@@ -47,6 +74,7 @@ class Document(BaseModel):
         media_type: str,
         text: str,
         metadata: Metadata | None = None,
+        page_starts: tuple[int, ...] = (),
     ) -> Self:
         text_hash = content_hash(text)
         return cls(
@@ -56,6 +84,24 @@ class Document(BaseModel):
             content_hash=text_hash,
             text=text,
             metadata=dict(metadata or {}),
+            page_starts=page_starts,
+        )
+
+    def pages_of(self, start: int, end: int) -> PageRange | None:
+        """The pages that ``text[start:end]`` touches, or ``None`` for a format without pages.
+
+        Raises:
+            ValueError: the span is empty or outside the text.
+        """
+        if not 0 <= start < end <= len(self.text):
+            raise ValueError(
+                f"invalid span [{start}, {end}) for document of length {len(self.text)}"
+            )
+        if not self.page_starts:
+            return None
+        return PageRange(
+            first=bisect_right(self.page_starts, start),
+            last=bisect_right(self.page_starts, end - 1),
         )
 
     @model_validator(mode="after")
@@ -65,6 +111,17 @@ class Document(BaseModel):
             raise ValueError("content_hash does not match text")
         if self.id != document_id(self.source, expected_hash):
             raise ValueError("id does not match source and content_hash")
+        return self
+
+    @model_validator(mode="after")
+    def _page_starts_fit_text(self) -> Self:
+        starts = self.page_starts
+        if starts and (
+            starts[0] != 0
+            or starts[-1] > len(self.text)
+            or any(later < earlier for earlier, later in pairwise(starts))
+        ):
+            raise ValueError("page_starts must begin at 0, never decrease and stay inside text")
         return self
 
 

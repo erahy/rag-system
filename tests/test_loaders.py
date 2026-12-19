@@ -12,6 +12,7 @@ from rag_system.ingestion import (
     load_document,
 )
 from rag_system.ingestion.loaders import HtmlLoader, TextLoader
+from rag_system.models import PageRange
 from tests.pdf_builder import (
     SAMPLE_PDF_PATH,
     SAMPLE_PDF_TITLE,
@@ -208,3 +209,23 @@ def test_registry_accepts_custom_loaders(tmp_path: Path) -> None:
 
     assert document.media_type == "text/csv"
     assert document.metadata == {"rows": 2}
+
+
+def test_pdf_pages_are_mapped_to_text_offsets(tmp_path: Path) -> None:
+    path = tmp_path / "manual.pdf"
+    path.write_bytes(build_text_pdf(["Alpha on one.", "", "Gamma on three."]))
+
+    document = load_document(path)
+
+    gamma = document.text.index("Gamma")
+    assert document.page_starts == (0, gamma, gamma)
+    assert document.pages_of(0, 5) == PageRange(first=1, last=1)
+    assert document.pages_of(gamma, gamma + 5) == PageRange(first=3, last=3)
+    assert document.pages_of(0, len(document.text)) == PageRange(first=1, last=3)
+
+
+def test_formats_without_pages_have_no_page_starts(fixtures_dir: Path) -> None:
+    for name in ("guide.md", "page.html", "plain.txt"):
+        document = load_document(fixtures_dir / name)
+        assert document.page_starts == ()
+        assert document.pages_of(0, 1) is None

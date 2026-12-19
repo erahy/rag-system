@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_system.generation.context import ContextPassage
+from rag_system.models import PageRange
 
 _MARKER = re.compile(r"\[\s*(\d+(?:\s*,\s*\d+)*)\s*\]")
 
@@ -22,6 +23,7 @@ class Citation(BaseModel):
     label: str
     start: int = Field(ge=0)
     end: int
+    pages: PageRange | None = None
 
 
 class ParsedCitations(BaseModel):
@@ -64,5 +66,6 @@ def parse_citations(text: str, passages: Sequence[ContextPassage]) -> ParsedCita
                 label=passage.label,
                 start=chunk.start,
                 end=chunk.end,
+                pages=passage.pages,
             )
     return ParsedCitations(citations=list(citations.values()), invalid_markers=list(invalid))

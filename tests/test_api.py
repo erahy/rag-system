@@ -35,6 +35,7 @@ from rag_system.generation import (
 from rag_system.observability import request_id_var
 from rag_system.reranking import RerankingError, RerankProviderError, RerankResponseError
 from rag_system.storage.base import MetadataFilter, SearchHit, StorageUnavailableError
+from tests.pdf_builder import build_text_pdf
 
 CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
 QUESTION = "What happens to a job when its worker process dies mid-task?"
@@ -198,7 +199,10 @@ def test_ask_returns_the_answer_with_resolved_citations(index: CorpusIndex) -> N
     cited = body["passages"][2]
     assert citation == {
         "number": 3,
-        **{key: cited[key] for key in ("chunk_id", "document_id", "source", "start", "end")},
+        **{
+            key: cited[key]
+            for key in ("chunk_id", "document_id", "source", "start", "end", "pages")
+        },
     }
 
 
@@ -394,3 +398,24 @@ def test_openapi_documents_the_error_body(client: TestClient) -> None:
     for status in ("422", "502", "503"):
         schema = paths["/ask"]["post"]["responses"][status]["content"]["application/json"]["schema"]
         assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
+
+
+def test_pdf_pages_are_in_search_hits_and_citations(tmp_path: Path) -> None:
+    (tmp_path / "manual.pdf").write_bytes(
+        build_text_pdf(["Installation needs Python.", "Workers poll the queue every second."])
+    )
+    (tmp_path / "notes.txt").write_text("Unrelated notes about colours.", encoding="utf-8")
+    pdf_index = build_corpus_index(
+        tmp_path,
+        chunking=ChunkingSettings(chunk_size=40, chunk_overlap=0),
+        retrieval=RetrievalSettings(method=RetrievalMethod.BM25),
+    )
+    model = ScriptedChatModel(["Every second [1]."])
+    with TestClient(create_app(pdf_index, chat_model=model)) as test_client:
+        paged = test_client.post("/search", json={"query": "workers poll"}).json()
+        plain = test_client.post("/search", json={"query": "colours"}).json()
+        answer = test_client.post("/ask", json={"question": "How often do workers poll?"}).json()
+
+    assert paged["hits"][0]["pages"] == {"first": 2, "last": 2}
+    assert plain["hits"][0]["pages"] is None
+    assert answer["citations"][0]["pages"] == {"first": 2, "last": 2}

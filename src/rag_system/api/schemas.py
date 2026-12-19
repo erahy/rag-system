@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from rag_system.models import Metadata
+from rag_system.models import Metadata, PageRange
 
 MAX_QUERY_CHARS = 2000
 MAX_TOP_K = 50
@@ -17,6 +17,9 @@ type QueryText = Annotated[
     str, StringConstraints(strip_whitespace=True, min_length=1, max_length=MAX_QUERY_CHARS)
 ]
 type TopK = Annotated[int, Field(ge=1, le=MAX_TOP_K)]
+
+
+_PAGES = "1-based pages the span is on, both included; null for formats without pages."
 
 
 class _Body(BaseModel):
@@ -52,6 +55,7 @@ class Passage(_Body):
     title: str | None
     start: int
     end: int
+    pages: PageRange | None = Field(description=_PAGES)
     text: str
     metadata: Metadata
 
@@ -68,6 +72,7 @@ class CitationBody(_Body):
     source: str
     start: int
     end: int
+    pages: PageRange | None = Field(description=_PAGES)
 
 
 class AskResponse(_Body):

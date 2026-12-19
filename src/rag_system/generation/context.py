@@ -5,7 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from rag_system.models import Chunk, Document
+from rag_system.models import Chunk, Document, PageRange
 from rag_system.storage.base import SearchHit
 
 PASSAGE_SEPARATOR = "\n\n"
@@ -26,6 +26,9 @@ class ContextPassage(BaseModel):
     source: str = Field(description="The document's canonical source (absolute POSIX path).")
     label: str = Field(description="How the source is shown to the model and the reader.")
     title: str | None = None
+    pages: PageRange | None = Field(
+        default=None, description="Pages the chunk is on; None for formats without pages."
+    )
 
 
 class AssembledContext(BaseModel):
@@ -43,6 +46,8 @@ def render_passage(passage: ContextPassage) -> str:
     header = f"[{passage.rank}] source: {passage.label}"
     if passage.title:
         header += f" | title: {passage.title}"
+    if passage.pages:
+        header += f" | {passage.pages}"
     return f"{header}\n{passage.chunk.text}"
 
 
@@ -88,6 +93,7 @@ def build_passages(
                 source=document.source,
                 label=source_label(document.source, source_root),
                 title=title if isinstance(title, str) and title.strip() else None,
+                pages=document.pages_of(hit.chunk.start, hit.chunk.end),
             )
         )
     return passages

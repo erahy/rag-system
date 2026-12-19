@@ -14,6 +14,7 @@ import pytest
 from rag_system.cli import EXIT_FAILURES, EXIT_NO_MODEL, EXIT_OK, EXIT_USAGE, main
 from rag_system.config import GenerationSettings
 from rag_system.generation import ChatModel, OpenAICompatibleChatModel, ScriptedChatModel
+from tests.pdf_builder import build_text_pdf
 
 CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
 QUESTION = "What happens to a job when its worker process dies mid-task?"
@@ -192,3 +193,20 @@ def test_answer_survives_a_stream_that_cannot_encode_it(monkeypatch: pytest.Monk
     out.flush()
     assert code == EXIT_OK
     assert raw.getvalue().startswith(b"Wait \\u2265 5 s [1].")
+
+
+def test_a_pdf_citation_names_its_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    (tmp_path / "manual.pdf").write_bytes(
+        build_text_pdf(["Installation needs Python.", "Workers poll the queue every second."])
+    )
+    model = ScriptedChatModel(["Every second [1]."])
+    use_model(monkeypatch, model)
+
+    code, out, err = run(
+        "ask", str(tmp_path), "How often do workers poll the queue?", "--chunk-size", "40",
+        "--chunk-overlap", "0",
+    )  # fmt: skip
+
+    assert code == EXIT_OK, err
+    assert "  [1] manual.pdf  page 2  chars 28-64  chunk " in out
+    assert "[1] source: manual.pdf | page 2\n" in model.calls[0][1].content

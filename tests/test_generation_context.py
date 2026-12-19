@@ -14,7 +14,7 @@ from rag_system.generation import (
     parse_citations,
 )
 from rag_system.generation.context import PASSAGE_SEPARATOR, render_passage, source_label
-from rag_system.models import Chunk, Document
+from rag_system.models import Chunk, Document, PageRange
 from rag_system.storage.base import SearchHit
 
 ALPHA = "Alpha jobs are stored in SQLite. Alpha workers poll every second."
@@ -211,3 +211,33 @@ def test_no_markers_give_no_citations(
 )
 def test_insufficient_context_answer_detection(text: str, declined: bool) -> None:
     assert is_insufficient_context_answer(text) is declined
+
+
+def test_pages_reach_the_prompt_header_and_the_citation() -> None:
+    document = Document.create(
+        source="/corpus/manual.pdf",
+        media_type="application/pdf",
+        text="First page.\n\nSecond page.",
+        page_starts=(0, 13),
+    )
+    hits = [
+        SearchHit(span(document, "Second page."), 2.0),
+        SearchHit(span(document, document.text), 1.0),
+    ]
+
+    context = assemble_context(hits, {document.id: document}, 1000)
+
+    assert context.text.startswith("[1] source: /corpus/manual.pdf | page 2\nSecond page.")
+    assert "[2] source: /corpus/manual.pdf | pages 1-2\n" in context.text
+    [citation] = parse_citations("Yes [1].", context.passages).citations
+    assert citation.pages == PageRange(first=2, last=2)
+
+
+def test_formats_without_pages_have_no_page_in_header_or_citation(
+    hits: list[SearchHit], documents: dict[str, Document]
+) -> None:
+    context = assemble_context(hits, documents, 10_000)
+    header = render_passage(context.passages[0]).splitlines()[0]
+    assert header == f"[1] source: {context.passages[0].label}"
+    [citation] = parse_citations("Yes [1].", context.passages).citations
+    assert citation.pages is None

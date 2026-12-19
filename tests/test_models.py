@@ -1,7 +1,7 @@
 import pytest
 from pydantic import ValidationError
 
-from rag_system.models import Chunk, Document
+from rag_system.models import Chunk, Document, PageRange
 
 
 def make_document(text: str = "alpha beta gamma", source: str = "/docs/a.txt") -> Document:
@@ -71,3 +71,39 @@ def test_chunk_rejects_text_that_does_not_match_offsets() -> None:
     data["end"] = 7
     with pytest.raises(ValidationError, match="end - start"):
         Chunk.model_validate(data)
+
+
+def paged_document(*starts: int) -> Document:
+    return Document.create(
+        source="/d.pdf", media_type="application/pdf", text="one\n\ntwo", page_starts=starts
+    )
+
+
+@pytest.mark.parametrize(
+    ("start", "end", "first", "last"), [(0, 3, 1, 1), (5, 8, 2, 2), (0, 5, 1, 1), (2, 6, 1, 2)]
+)
+def test_pages_of_a_span(start: int, end: int, first: int, last: int) -> None:
+    assert paged_document(0, 5).pages_of(start, end) == PageRange(first=first, last=last)
+
+
+@pytest.mark.parametrize(("start", "end"), [(-1, 3), (3, 3), (0, 9)])
+def test_pages_of_rejects_invalid_spans(start: int, end: int) -> None:
+    with pytest.raises(ValueError, match="invalid span"):
+        paged_document(0, 5).pages_of(start, end)
+
+
+@pytest.mark.parametrize("starts", [(1, 5), (0, 5, 4), (0, 9)])
+def test_document_rejects_page_starts_that_do_not_fit_the_text(starts: tuple[int, ...]) -> None:
+    with pytest.raises(ValidationError, match="page_starts"):
+        paged_document(*starts)
+
+
+def test_page_starts_do_not_change_the_document_id() -> None:
+    assert paged_document(0, 5).id == paged_document().id
+
+
+def test_page_range_text_and_order() -> None:
+    assert str(PageRange(first=3, last=3)) == "page 3"
+    assert str(PageRange(first=3, last=5)) == "pages 3-5"
+    with pytest.raises(ValidationError, match="last must not be before first"):
+        PageRange(first=3, last=2)

@@ -832,8 +832,9 @@ def _print_answer(answer: Answer, out: TextIO) -> None:
     if answer.citations:
         print("citations:", file=out)
         for citation in answer.citations:
+            where = f"{citation.label}  {citation.pages}" if citation.pages else citation.label
             print(
-                f"  [{citation.number}] {citation.label}  chars {citation.start}-{citation.end}  "
+                f"  [{citation.number}] {where}  chars {citation.start}-{citation.end}  "
                 f"chunk {citation.chunk_id[:12]}",
                 file=out,
             )
