@@ -6,7 +6,8 @@ wording is correct: a wrong sentence citing the right passage scores full marks.
 
 A report can carry an :class:`AnswerRun` (corpus and dataset fingerprints and the retrieval setup),
 so two reports can be checked for comparability before their scores are compared. A run stopped by
-a server that went away raises :class:`AnswerRunStoppedError` with the report of what was scored.
+a server that went away raises :class:`AnswerRunStoppedError` with the report of what was scored,
+and one stopped with Ctrl+C raises :class:`AnswerRunInterrupted` with the same.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -131,8 +132,8 @@ class AnswerReport(BaseModel):
     )
     stopped: str | None = Field(
         default=None,
-        description="The error that ended the run early; ``queries`` then covers only the first "
-        "part of the dataset. None for a complete run.",
+        description="What ended the run early: an error, or ``interrupted``; ``queries`` then "
+        "covers only the first part of the dataset. None for a complete run.",
     )
     model: str
     retriever: str
@@ -190,6 +191,17 @@ class AnswerRunStoppedError(Exception):
         self.error = error
 
 
+class AnswerRunInterrupted(KeyboardInterrupt):
+    """Ctrl+C after at least one answer was scored; ``report`` holds what was scored.
+
+    Still a ``KeyboardInterrupt``, so a caller that does not know this class stops as usual.
+    """
+
+    def __init__(self, report: AnswerReport) -> None:
+        super().__init__(f"interrupted after {len(report.queries)} queries")
+        self.report = report
+
+
 def evaluate_answers(
     dataset: Sequence[EvalQuery],
     retriever: Retriever,
@@ -210,6 +222,8 @@ def evaluate_answers(
     Raises:
         ValueError: ``dataset`` is empty.
         AnswerRunStoppedError: such an error ended the run after at least one scored answer.
+        AnswerRunInterrupted: Ctrl+C after at least one scored answer; the query in progress is
+            left out. Before that, the plain ``KeyboardInterrupt`` goes through.
         ChatProviderError, EmbeddingError, RerankingError, StorageError: the same, when no answer
             had been scored; also when every request of a short dataset failed.
     """
@@ -217,10 +231,10 @@ def evaluate_answers(
         raise ValueError("dataset must not be empty")
     evaluations: list[AnswerEvaluation] = []
 
-    def report(stopped: Exception | None = None) -> AnswerReport:
+    def report(stopped: str | None = None) -> AnswerReport:
         return AnswerReport(
             run=run,
-            stopped=None if stopped is None else f"{type(stopped).__name__}: {stopped}",
+            stopped=stopped,
             model=chat_model.model_name,
             retriever=retriever.name,
             top_k=settings.top_k,
@@ -246,14 +260,18 @@ def evaluate_answers(
             evaluations.append(_failed(query, error))
             if provider_errors in (MAX_CONSECUTIVE_PROVIDER_ERRORS, len(dataset)):
                 if scored_any():
-                    raise AnswerRunStoppedError(report(error), error) from error
+                    raise AnswerRunStoppedError(report(_describe(error)), error) from error
                 raise
         except ChatResponseError as error:
             provider_errors = 0
             evaluations.append(_failed(query, error))
         except (EmbeddingError, RerankingError, StorageError) as error:
             if scored_any():
-                raise AnswerRunStoppedError(report(error), error) from error
+                raise AnswerRunStoppedError(report(_describe(error)), error) from error
+            raise
+        except KeyboardInterrupt:
+            if scored_any():
+                raise AnswerRunInterrupted(report("interrupted")) from None
             raise
         else:
             provider_errors = 0
@@ -287,8 +305,12 @@ def score_answer(query: EvalQuery, answer: Answer) -> AnswerEvaluation:
 
 def _failed(query: EvalQuery, error: Exception) -> AnswerEvaluation:
     return AnswerEvaluation(
-        query_id=query.id, outcome="failed", answer=None, error=f"{type(error).__name__}: {error}"
+        query_id=query.id, outcome="failed", answer=None, error=_describe(error)
     )
+
+
+def _describe(error: Exception) -> str:
+    return f"{type(error).__name__}: {error}"
 
 
 def _group(

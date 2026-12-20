@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-19
 - Amends: ADR 0010
+- Amended: 2026-12-20 (decision 6: Ctrl+C)
 
 ## Context
 
@@ -27,10 +28,16 @@ it, because the run raised instead of returning.
    They come from the retrieval side, where the clients have already retried and where the next query
    would meet the same problem.
 5. **A partial run exits 1.** Exit code 2 keeps its meaning that nothing was measured.
+6. **Ctrl+C keeps the report too** (2026-12-20). `evaluate_answers` raises `AnswerRunInterrupted` with the
+   partial report, whose `stopped` is `interrupted`. It is a `KeyboardInterrupt`, not an
+   `AnswerRunStoppedError`: code that catches `Exception` around an evaluation must not swallow an
+   interrupt. The query in progress is left out rather than counted as failed. The command prints and
+   writes the report and exits 130, the shell convention; the other commands now exit the same way
+   instead of with a traceback, except `serve`, whose shutdown uvicorn handles.
 
 ## Consequences
 
 - A partial report cannot be resumed: the run starts again from the first query.
 - `stopped` and the error of a failed query are the exception's text, which can name a host.
-- An interrupted run (Ctrl+C) still loses its answers.
+- Only SIGINT is handled; a killed process still loses its answers.
 - All of this is tested with scripted replies; no real model has produced a report.

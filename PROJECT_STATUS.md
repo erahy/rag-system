@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-20 (session 17)
+Last updated: 2026-12-20 (session 18)
 
 ## Objective
 
@@ -216,6 +216,11 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   `ask --filter KEY=VALUE`, accept `source`, `title` and `media_type` next to `document_id` and chunk
   metadata. `resolve_filter` turns them into document ids, so chunks and stored collections are
   unchanged; stores accept a set of ids. 29 new test cases (one needs pgvector), ADR 0017.
+- 2026-12-20 (session 18): `evaluate-answers` keeps its scores on Ctrl+C: `AnswerRunInterrupted` (a
+  `KeyboardInterrupt` with the partial report), printed and written as `PARTIAL`, exit code 130. Ctrl+C in
+  the other commands exits 130 with one line instead of a traceback (`serve` still shuts down through
+  uvicorn). 6 new test cases, two with a real
+  SIGINT; ADR 0015, decision 6.
 
 ## Remaining tasks
 
@@ -232,7 +237,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   between machines and folders.
 - Answer evaluation scores citations, not wording: a false sentence citing the right passage scores
   full marks, and evidence the dataset does not list lowers citation precision. It has only scored
-  scripted replies. A partial report cannot be resumed, and Ctrl+C still loses the answers.
+  scripted replies. A partial report (lost server or Ctrl+C) cannot be resumed.
 
 - HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); with
   the memory backend the index is rebuilt on every start (the pgvector backend reuses the stored
@@ -306,6 +311,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-20 (session 18): `pytest` 771 passed and 27 skipped (pgvector, Docker Desktop not running; CI
+runs them); ruff, ruff format, mypy (65 source files) clean; benchmark replay unchanged. No live model
+run.
 
 2026-12-20 (session 17): `pytest` 765 passed and 27 skipped (pgvector, Docker Desktop not running; CI
 runs them, the new set-of-ids query included); ruff, ruff format, mypy (65 source files) clean;
@@ -445,8 +454,9 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 ## Exact next step
 
 (Carried over from session 14: Docker Desktop was not running on 2026-12-19 or 2026-12-20, and an image
-that nobody has built is not worth committing. Without Docker, take this instead: make
-`evaluate-answers` keep its partial report on Ctrl+C, as it already does when a server is lost.)
+that nobody has built is not worth committing. Without Docker, take this instead: let
+`evaluate-answers` resume from a partial report of the same corpus, dataset, model and settings, so that
+a long local run does not start again from the first query.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

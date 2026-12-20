@@ -10,6 +10,7 @@ from rag_system.config import ChunkingSettings, GenerationSettings, RetrievalSet
 from rag_system.evaluation import (
     AnswerReport,
     AnswerRun,
+    AnswerRunInterrupted,
     AnswerRunStoppedError,
     EvalQuery,
     evaluate_answers,
@@ -65,21 +66,21 @@ class FlakyChatModel:
 
     model_name = "flaky-test-double"
 
-    def __init__(self, script: Sequence[str | Exception]) -> None:
+    def __init__(self, script: Sequence[str | BaseException]) -> None:
         self.script = list(script)
         self.calls = 0
 
     def complete(self, messages: Sequence[ChatMessage]) -> str:
         step = self.script[self.calls]
         self.calls += 1
-        if isinstance(step, Exception):
+        if isinstance(step, BaseException):
             raise step
         return step
 
 
 def evaluate(
     dataset: Sequence[EvalQuery],
-    replies: Sequence[str | Exception],
+    replies: Sequence[str | BaseException],
     *,
     top_k: int = 3,
     run: AnswerRun | None = None,
@@ -195,6 +196,27 @@ def test_three_provider_errors_before_any_answer_raise_the_error_itself() -> Non
     down = [ChatProviderError(f"refused {i}") for i in range(3)]
     with pytest.raises(ChatProviderError, match="refused 2"):
         evaluate(many(6), down)
+
+
+def test_ctrl_c_keeps_what_was_scored_and_leaves_the_current_query_out() -> None:
+    with pytest.raises(AnswerRunInterrupted) as raised:
+        evaluate(many(6), ["Fine [1].", ChatResponseError("cut"), KeyboardInterrupt()])
+    report = raised.value.report
+    assert report.stopped == "interrupted"
+    assert [scored.outcome for scored in report.queries] == ["cited", "failed"]
+    assert "PARTIAL: stopped after 2 queries" in report.summary()
+
+
+def test_ctrl_c_is_still_a_keyboard_interrupt_for_other_callers() -> None:
+    with pytest.raises(KeyboardInterrupt):
+        evaluate(many(2), ["Fine [1].", KeyboardInterrupt()])
+
+
+@pytest.mark.parametrize("before", [[], [ChatResponseError("cut")]])
+def test_ctrl_c_before_any_scored_answer_has_no_report(before: list[Exception]) -> None:
+    with pytest.raises(KeyboardInterrupt) as raised:
+        evaluate(many(3), [*before, KeyboardInterrupt()])
+    assert not isinstance(raised.value, AnswerRunInterrupted)
 
 
 class LostStoreRetriever(FixedRetriever):

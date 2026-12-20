@@ -1,12 +1,20 @@
 """The ``evaluate-answers`` command. Replies are scripted; no test talks to a real model."""
 
 import io
+import signal
 from collections.abc import Sequence
 from pathlib import Path
 
 import pytest
 
-from rag_system.cli import EXIT_FAILURES, EXIT_NO_MODEL, EXIT_OK, EXIT_USAGE, main
+from rag_system.cli import (
+    EXIT_FAILURES,
+    EXIT_INTERRUPTED,
+    EXIT_NO_MODEL,
+    EXIT_OK,
+    EXIT_USAGE,
+    main,
+)
 from rag_system.config import RetrievalMethod
 from rag_system.evaluation import AnswerReport, load_records
 from rag_system.generation import ChatMessage, ChatModel, ChatProviderError, ChatResponseError
@@ -114,6 +122,45 @@ def test_a_server_lost_part_way_still_writes_the_scores_so_far(
     assert report.run is not None
     assert report.run.embedding is not None
     assert report.run.embedding.model_name.startswith("hashing")
+
+
+class InterruptedChatModel(RepeatingChatModel):
+    """Test double: presses Ctrl+C while it is answering call number ``at``."""
+
+    def __init__(self, at: int) -> None:
+        super().__init__("See [1].")
+        self.at = at
+
+    def complete(self, messages: Sequence[ChatMessage]) -> str:
+        reply = super().complete(messages)
+        if self.calls == self.at:
+            signal.raise_signal(signal.SIGINT)
+        return reply
+
+
+def test_ctrl_c_still_prints_and_writes_the_scores_so_far(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_model(monkeypatch, InterruptedChatModel(at=3))
+    output = tmp_path / "report.json"
+
+    code, out, err = run(str(CORPUS), str(DATASET), "--output", str(output))
+
+    assert (code, err) == (EXIT_INTERRUPTED, "error: interrupted\n")
+    assert "PARTIAL: stopped after 2 of 31 queries" in out
+    report = AnswerReport.model_validate_json(output.read_text(encoding="utf-8"))
+    assert report.stopped == "interrupted"
+    assert (report.overall.queries, report.overall.cited) == (2, 2)
+
+
+def test_ctrl_c_before_the_first_answer_writes_nothing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_model(monkeypatch, InterruptedChatModel(at=1))
+    output = tmp_path / "report.json"
+    code, out, err = run(str(CORPUS), str(DATASET), "--output", str(output))
+    assert (code, out, err) == (EXIT_INTERRUPTED, "", "error: interrupted\n")
+    assert not output.exists()
 
 
 def test_no_model_configured_exits_2() -> None:

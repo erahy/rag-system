@@ -407,7 +407,8 @@ A mean covers only the answers a score is defined for, so read it with the `cite
 `declined` counts. A query whose request fails is listed and the run goes on (exit code 1). Three
 failed requests in a row end it, as does a lost vector store, embedding or rerank server; what was
 scored until then is still printed and written, marked `PARTIAL` (exit code 1, or 2 when nothing had
-been scored because the chat server or the database could not be reached).
+been scored because the chat server or the database could not be reached). Ctrl+C does the same and
+exits with 130; the question in progress is left out.
 
 The report also records what it was measured on: content fingerprints of the corpus and the dataset
 (the same ones as in the retrieval records), chunking, retrieval, reranking and embedding settings.

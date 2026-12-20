@@ -9,7 +9,7 @@
   numbered citations.
 - ``python -m rag_system evaluate-answers <corpus> <dataset>``: ask the chat model every query of
   a judged dataset and score the citations against the judged evidence. A run that loses its server
-  part-way still prints and writes what it scored, marked as partial.
+  part-way, or is stopped with Ctrl+C, still prints and writes what it scored, marked as partial.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
   and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
 - ``python -m rag_system index <corpus>``: embed a corpus into the pgvector collection that
@@ -58,6 +58,7 @@ from rag_system.evaluation import (
     AnswerReport,
     AnswerRun,
     AnswerRunError,
+    AnswerRunInterrupted,
     AnswerRunStoppedError,
     DatasetError,
     EvalQuery,
@@ -103,6 +104,8 @@ EXIT_NO_MODEL = 2
 EXIT_NO_STORE = 2
 """pgvector backend: the database is unreachable, or the collection was built for another
 embedding model or chunking, or is out of date with the corpus."""
+EXIT_INTERRUPTED = 130
+"""Ctrl+C. ``evaluate-answers`` first prints and writes what it had scored."""
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -576,7 +579,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     ready = _prepare_answering(args, err)
     if isinstance(ready, int):
         return ready
-    stopped_by: AnswerRunError | None = None
+    stopped_by: AnswerRunError | AnswerRunInterrupted | None = None
     try:
         report = evaluate_answers(
             dataset,
@@ -589,6 +592,9 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         )
     except AnswerRunStoppedError as exc:
         report, stopped_by = exc.report, exc.error
+    except AnswerRunInterrupted as exc:
+        report = exc.report
+        stopped_by = exc
     except (GenerationError, EmbeddingError, RerankingError, StorageError) as exc:
         return _report_run_error(exc, args.corpus, err)
     finally:
@@ -599,6 +605,9 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_text(report.model_dump_json(indent=2) + "\n", encoding="utf-8", newline="\n")
         print(f"wrote {output}", file=out)
+    if isinstance(stopped_by, AnswerRunInterrupted):
+        print("error: interrupted", file=err)
+        return EXIT_INTERRUPTED
     if stopped_by is not None:
         _report_run_error(stopped_by, args.corpus, err)
         return EXIT_FAILURES
@@ -889,6 +898,14 @@ def main(
         # lacks; print an escape sequence instead of failing after the work is done.
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(errors="backslashreplace")
+    try:
+        return _dispatch(args, out, err)
+    except KeyboardInterrupt:
+        print("error: interrupted", file=err)
+        return EXIT_INTERRUPTED
+
+
+def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if args.command == "ingest":
         return _ingest(args, out, err)
     if args.command == "evaluate":
