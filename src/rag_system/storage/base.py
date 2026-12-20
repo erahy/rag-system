@@ -6,10 +6,12 @@ from typing import NamedTuple, Protocol
 from rag_system.embeddings.base import Vector
 from rag_system.models import Chunk, MetadataValue
 
-type MetadataFilter = Mapping[str, MetadataValue]
+type MetadataFilter = Mapping[str, MetadataValue | frozenset[str]]
 """Exact-match conditions on chunk metadata; every key must be present and equal.
 
-The reserved key ``document_id`` matches the chunk's document instead of its metadata.
+The reserved key ``document_id`` matches the chunk's document instead of its metadata. It also
+takes a frozenset of ids, which any of them satisfies (an empty one matches nothing); no other key
+does.
 """
 
 DOCUMENT_ID_KEY = "document_id"
@@ -91,7 +93,8 @@ def matches(chunk: Chunk, where: MetadataFilter | None) -> bool:
         return True
     for key, expected in where.items():
         if key == DOCUMENT_ID_KEY:
-            if chunk.document_id != expected:
+            allowed = expected if isinstance(expected, frozenset) else {expected}
+            if chunk.document_id not in allowed:
                 return False
         elif key not in chunk.metadata or chunk.metadata[key] != expected:
             return False

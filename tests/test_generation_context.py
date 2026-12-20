@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 
+from rag_system.documents import source_label
 from rag_system.generation import (
     INSUFFICIENT_CONTEXT_ANSWER,
     SYSTEM_PROMPT,
@@ -13,7 +14,7 @@ from rag_system.generation import (
     is_insufficient_context_answer,
     parse_citations,
 )
-from rag_system.generation.context import PASSAGE_SEPARATOR, render_passage, source_label
+from rag_system.generation.context import PASSAGE_SEPARATOR, render_passage
 from rag_system.models import Chunk, Document, PageRange
 from rag_system.storage.base import SearchHit
 

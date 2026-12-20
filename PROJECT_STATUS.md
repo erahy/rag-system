@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-19 (session 16)
+Last updated: 2026-12-20 (session 17)
 
 ## Objective
 
@@ -52,6 +52,7 @@ src/rag_system/
                    character budget, dropped passages listed), prompt with an explicit
                    insufficient-context reply, parse_citations ([n] -> chunk id + exact offsets,
                    invalid markers reported), generate_answer -> Answer, build_chat_model
+  documents.py     source labels, titles, resolve_filter (source / title / media_type -> document ids)
   _http.py         RetryingPost and helpers shared by the embedding, chat and rerank clients
   corpus_index.py  build_corpus_index -> CorpusIndex (documents, retriever, skipped files), shared by
                    `ask` and `serve`; reuses a stored collection after checking its chunk ids;
@@ -60,7 +61,7 @@ src/rag_system/
                    schemas, errors.py (all exception -> HTTP mapping), middleware.py (request id,
                    one log line per request, last-resort 500)
   observability.py JsonFormatter, configure_json_logging, request_id_var (context variable)
-  cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars]
+  cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars --filter KEY=VALUE]
                    | evaluate-answers <corpus> <dataset> [--output report.json]
                    | serve <corpus> [--host --port + chunking / retriever / reranker options]
                    | index <corpus> [chunking options] (pgvector backend only)
@@ -87,7 +88,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0016, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0017, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -211,12 +212,16 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   collections and recorded rows are unchanged. `pages` is in the passage header the model sees, in
   citations, in `ask` output and in `/search` and `/ask` responses; null for formats without pages.
   27 new test cases, ADR 0016.
+- 2026-12-20 (session 17): filters on document fields. `filters` in `/search` and `/ask`, and the new
+  `ask --filter KEY=VALUE`, accept `source`, `title` and `media_type` next to `document_id` and chunk
+  metadata. `resolve_filter` turns them into document ids, so chunks and stored collections are
+  unchanged; stores accept a set of ids. 29 new test cases (one needs pgvector), ADR 0017.
 
 ## Remaining tasks
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
 - An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
-  `evaluate`; a way to drop or rebuild a collection from the CLI; document-level metadata filters.
+  `evaluate`; a way to drop or rebuild a collection from the CLI.
 - Judged groundedness and relevance of answers (needs a judge model).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
@@ -274,7 +279,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - The Driftwood benchmark is small and synthetic; 1000-character chunks score higher partly
   because the corpus is only 13 chunks at that size.
 - `InMemoryVectorStore` is O(chunks x dimensions) per query in pure Python.
-- Metadata filters are exact-match on chunk metadata (plus `document_id`) only.
+- Filters are exact and case-sensitive (no prefix, list or range), and a misspelled key matches nothing
+  instead of being refused.
 - An evidence passage split across two chunks is found in neither; passages must be shorter
   than the smallest chunk size under test.
 - The hashing embedder does no stemming ("finds" and "find" are different tokens).
@@ -300,6 +306,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-20 (session 17): `pytest` 765 passed and 27 skipped (pgvector, Docker Desktop not running; CI
+runs them, the new set-of-ids query included); ruff, ruff format, mypy (65 source files) clean;
+benchmark replay unchanged. No live model run.
 
 2026-12-19 (session 16): `pytest` 737 passed and 26 skipped (pgvector, Docker Desktop not running; CI
 runs them); ruff, ruff format, mypy (64 source files) clean; benchmark replay unchanged. A one-off
@@ -419,6 +429,8 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 - ADR 0016: pages are looked up from the document when passages are built, not stored on chunks, so
   existing pgvector collections need no re-index.
+- ADR 0017: document fields in a filter are resolved to document ids before retrieval, for the same
+  reason; a filter takes the value a response shows.
 
 ## Recommended next tasks
 
@@ -432,8 +444,9 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over from session 14: Docker Desktop was not running in either session of 2026-12-19, and an image that nobody
-has built is not worth committing.)
+(Carried over from session 14: Docker Desktop was not running on 2026-12-19 or 2026-12-20, and an image
+that nobody has built is not worth committing. Without Docker, take this instead: make
+`evaluate-answers` keep its partial report on Ctrl+C, as it already does when a server is lost.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

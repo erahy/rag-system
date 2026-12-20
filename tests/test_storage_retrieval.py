@@ -81,6 +81,16 @@ class TestInMemoryVectorStore:
         assert [h.chunk for h in by_doc] == manual
         assert vectors.search([1, 0, 0], 5, {"missing_key": "x"}) == []
 
+    def test_a_set_of_document_ids_matches_any_of_them(self) -> None:
+        a, b, c = (chunks_of("same text", source=name) for name in ("a.md", "b.md", "c.md"))
+        vectors = store()
+        vectors.add([*a, *b, *c], [[1, 0, 0]] * 3)
+
+        wanted = frozenset({a[0].document_id, c[0].document_id, "unknown"})
+        hits = vectors.search([1, 0, 0], 5, {"document_id": wanted})
+        assert {hit.chunk.document_id for hit in hits} == {a[0].document_id, c[0].document_id}
+        assert vectors.search([1, 0, 0], 5, {"document_id": frozenset()}) == []
+
     def test_zero_query_matches_nothing_and_zero_vectors_score_zero(self) -> None:
         stored, empty = chunks_of("word", "other")
         vectors = store()

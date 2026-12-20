@@ -18,6 +18,7 @@ from rag_system.api.schemas import (
 )
 from rag_system.config import GenerationSettings
 from rag_system.corpus_index import CorpusIndex
+from rag_system.documents import resolve_filter
 from rag_system.generation import ChatModel, ContextPassage, build_passages, generate_answer
 
 
@@ -50,7 +51,8 @@ def create_app(
 
     @app.post("/search", responses=_error_responses(422, 502, 503))
     def search(body: SearchRequest, request: Request) -> SearchResponse:
-        hits = index.retriever.retrieve(body.query, body.top_k, body.filters)
+        where = resolve_filter(body.filters, index.documents, source_root=index.root)
+        hits = index.retriever.retrieve(body.query, body.top_k, where)
         request.state.log_fields.update(top_k=body.top_k, hits=len(hits))
         passages = build_passages(hits, index.documents, source_root=index.root)
         return SearchResponse(

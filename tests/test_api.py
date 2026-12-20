@@ -137,6 +137,35 @@ def test_search_filters_by_document_and_metadata(client: TestClient) -> None:
     assert {hit["metadata"]["heading_path"] for hit in by_heading} == {heading}
 
 
+@pytest.mark.parametrize(
+    ("filters", "sources"),
+    [
+        ({"source": "overview.md"}, {"overview.md"}),
+        ({"media_type": "text/html"}, {"operations.html"}),
+        ({"media_type": "text/markdown", "source": "operations.html"}, set()),
+        ({"source": "no-such-file.md"}, set()),
+    ],
+)
+def test_search_filters_by_document_fields(
+    client: TestClient, filters: dict[str, str], sources: set[str]
+) -> None:
+    response = client.post("/search", json={"query": QUESTION, "top_k": 50, "filters": filters})
+    assert response.status_code == 200
+    assert {hit["source"] for hit in response.json()["hits"]} == sources
+
+
+def test_a_title_in_a_response_works_as_a_filter(client: TestClient) -> None:
+    everything = client.post("/search", json={"query": QUESTION, "top_k": 50}).json()["hits"]
+    assert {hit["title"] is None for hit in everything} == {True, False}
+    for title in {hit["title"] for hit in everything}:
+        hits = client.post(
+            "/search", json={"query": QUESTION, "top_k": 50, "filters": {"title": title}}
+        ).json()["hits"]
+        assert [hit["chunk_id"] for hit in hits] == [
+            hit["chunk_id"] for hit in everything if hit["title"] == title
+        ]
+
+
 def test_search_without_matches_is_an_empty_list(client: TestClient) -> None:
     response = client.post("/search", json={"query": "zzzzqqqq"})
     assert response.status_code == 200
@@ -223,6 +252,15 @@ def test_ask_applies_filters_before_generation(index: CorpusIndex) -> None:
     assert (body["model_called"], body["declined"]) == (False, True)
     assert body["answer"] == INSUFFICIENT_CONTEXT_ANSWER
     assert model.calls == []
+
+
+def test_ask_filters_by_source(index: CorpusIndex) -> None:
+    body = (
+        ask_client(index, ScriptedChatModel(["Ready again [1]."]))
+        .post("/ask", json={"question": QUESTION, "filters": {"source": "overview.md"}})
+        .json()
+    )
+    assert {passage["source"] for passage in body["passages"]} == {"overview.md"}
 
 
 def test_ask_without_a_chat_model_is_503(client: TestClient) -> None:

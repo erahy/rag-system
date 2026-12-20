@@ -155,6 +155,17 @@ def _parser() -> argparse.ArgumentParser:
     )
     ask.add_argument("corpus", type=Path, help="Directory of documents to answer from.")
     ask.add_argument("question", help="The question to answer.")
+    ask.add_argument(
+        "--filter",
+        action="append",
+        type=_filter_condition,
+        default=[],
+        metavar="KEY=VALUE",
+        dest="filters",
+        help="Answer only from passages where KEY is exactly VALUE: source (as shown in "
+        "citations), title, media_type, document_id, or chunk metadata such as heading_path. "
+        "Repeat to narrow further.",
+    )
     _add_chunking_options(ask)
     _add_retrieval_options(ask, default=RetrievalMethod.BM25)
     _add_generation_options(ask)
@@ -210,6 +221,13 @@ def _parser() -> argparse.ArgumentParser:
     index.add_argument("corpus", type=Path, help="Directory of documents to index.")
     _add_chunking_options(index)
     return parser
+
+
+def _filter_condition(text: str) -> tuple[str, str]:
+    key, separator, value = text.partition("=")
+    if not separator or not key.strip():
+        raise argparse.ArgumentTypeError(f"expected KEY=VALUE, got {text!r}")
+    return key.strip(), value
 
 
 def _add_generation_options(command: argparse.ArgumentParser) -> None:
@@ -517,6 +535,10 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     if not args.question.strip():
         print("error: the question must not be empty", file=err)
         return EXIT_USAGE
+    where = dict(args.filters)
+    if len(where) < len(args.filters):
+        print("error: --filter names the same key twice; a passage cannot match both", file=err)
+        return EXIT_USAGE
     ready = _prepare_answering(args, err)
     if isinstance(ready, int):
         return ready
@@ -527,6 +549,7 @@ def _ask(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             ready.chat_model,
             ready.index.documents,
             ready.generation,
+            where=where,
             source_root=args.corpus,
         )
     except (GenerationError, EmbeddingError, RerankingError) as exc:

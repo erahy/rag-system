@@ -121,6 +121,32 @@ def test_prints_answer_citations_and_warnings(monkeypatch: pytest.MonkeyPatch) -
     assert str(CORPUS.as_posix()) not in model.calls[0][1].content
 
 
+def test_filters_limit_the_passages(monkeypatch: pytest.MonkeyPatch) -> None:
+    model = ScriptedChatModel(["Restart it [1]."])
+    use_model(monkeypatch, model)
+    chunking = ["--strategy", "markdown", "--chunk-size", "300", "--chunk-overlap", "50"]
+
+    code, out, err = run(
+        "ask", str(CORPUS), QUESTION, *chunking, "--filter", "media_type=text/markdown",
+        "--filter", "source=troubleshooting.md",
+    )  # fmt: skip
+
+    assert code == EXIT_OK, err
+    assert "  [1] troubleshooting.md  chars " in out
+    prompt = model.calls[0][1].content
+    assert prompt.count("source: ") == prompt.count("source: troubleshooting.md") > 1
+
+
+@pytest.mark.parametrize("value", ["source", "=overview.md", ""])
+def test_a_filter_without_a_key_or_value_is_a_usage_error(
+    value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        run("ask", str(CORPUS), QUESTION, "--filter", value)
+    assert exited.value.code == EXIT_USAGE
+    assert "expected KEY=VALUE" in capsys.readouterr().err
+
+
 def test_uncited_answer_is_flagged(monkeypatch: pytest.MonkeyPatch) -> None:
     use_model(monkeypatch, ScriptedChatModel(["It becomes ready again."]))
     code, out, _ = run("ask", str(CORPUS), QUESTION)
@@ -168,6 +194,7 @@ def test_reranker_option_reranks_the_retrieved_passages(monkeypatch: pytest.Monk
         ([QUESTION, "--rerank-depth", "5"], "--rerank-depth needs --reranker"),
         ([QUESTION, "--reranker", "lexical_coverage", "--rerank-depth", "0"], "invalid settings"),
         ([QUESTION, "--top-k", "0"], "invalid settings"),
+        ([QUESTION, "--filter", "title=a", "--filter", "title=b"], "names the same key twice"),
         ([QUESTION, "--context-chars", "0"], "invalid settings"),
     ],
 )

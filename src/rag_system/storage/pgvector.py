@@ -180,8 +180,13 @@ class PgVectorStore:
             conditions.append(sql.SQL("metadata @> %s::jsonb"))
             parameters.append(json.dumps(metadata))
         if where and DOCUMENT_ID_KEY in where:
-            conditions.append(sql.SQL("document_id = %s"))
-            parameters.append(where[DOCUMENT_ID_KEY])
+            wanted = where[DOCUMENT_ID_KEY]
+            if isinstance(wanted, frozenset):
+                conditions.append(sql.SQL("document_id = ANY(%s)"))
+                parameters.append(sorted(wanted))
+            else:
+                conditions.append(sql.SQL("document_id = %s"))
+                parameters.append(wanted)
         filter_clause = (
             sql.SQL("WHERE ") + sql.SQL(" AND ").join(conditions) if conditions else sql.SQL("")
         )

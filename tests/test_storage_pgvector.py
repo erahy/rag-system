@@ -140,6 +140,19 @@ def test_metadata_and_document_filters(stores: list[PgVectorStore]) -> None:
     assert store.search([1, 0, 0], 5, {"missing_key": "x"}) == []
 
 
+def test_a_set_of_document_ids_matches_any_of_them(stores: list[PgVectorStore]) -> None:
+    a, b, c = (chunks_of("same text", source=name, kind=name[0]) for name in ("a", "b", "c"))
+    store = open_store(stores)
+    store.add([*a, *b, *c], [[1, 0, 0]] * 3)
+
+    wanted = frozenset({a[0].document_id, c[0].document_id, "unknown"})
+    hits = store.search([1, 0, 0], 5, {"document_id": wanted})
+    assert {hit.chunk.document_id for hit in hits} == {a[0].document_id, c[0].document_id}
+    both = store.search([1, 0, 0], 5, {"document_id": wanted, "kind": "c"})
+    assert [hit.chunk for hit in both] == c
+    assert store.search([1, 0, 0], 5, {"document_id": frozenset()}) == []
+
+
 def test_zero_query_matches_nothing(stores: list[PgVectorStore]) -> None:
     store = open_store(stores)
     store.add(chunks_of("word"), [[1, 0, 0]])

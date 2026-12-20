@@ -6,6 +6,7 @@ from pathlib import Path
 from pydantic import BaseModel, ConfigDict, Field
 
 from rag_system.config import GenerationSettings
+from rag_system.documents import resolve_filter
 from rag_system.generation.base import ChatModel
 from rag_system.generation.citations import Citation, parse_citations
 from rag_system.generation.context import ContextPassage, assemble_context
@@ -53,8 +54,9 @@ def generate_answer(
     """Answer ``question`` from the ``settings.top_k`` chunks ``retriever`` returns.
 
     ``documents`` maps document ids to documents (for sources and titles). ``source_root``, when
-    given, makes source labels relative to it. When no passage fits the context budget the model
-    is not called and the answer is the insufficient-context reply.
+    given, makes source labels relative to it. ``where`` may also name the document fields that
+    :func:`~rag_system.documents.resolve_filter` knows. When no passage fits the context budget
+    the model is not called and the answer is the insufficient-context reply.
 
     Raises:
         ValueError: ``question`` is blank, or a hit's document is missing from ``documents``.
@@ -62,7 +64,8 @@ def generate_answer(
     """
     if not question.strip():
         raise ValueError("question must not be empty")
-    hits = retriever.retrieve(question, settings.top_k, where)
+    scope = resolve_filter(where, documents, source_root=source_root)
+    hits = retriever.retrieve(question, settings.top_k, scope)
     context = assemble_context(
         hits, documents, settings.context_char_budget, source_root=source_root
     )

@@ -56,7 +56,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   [Persistent index with pgvector](#persistent-index-with-pgvector) and ADR 0013).
 - **Retrieval** (`rag_system.retrieval`): three retrievers behind one `Retriever` protocol
   (`retrieve(query, k, where)`, best first, ties ordered by chunk text and offset, same metadata and
-  `document_id` filters):
+  `document_id` filters; `rag_system.documents.resolve_filter` turns conditions on a document's
+  source, title or media type into document ids, see `docs/adr/0017-document-filters.md`):
   - `DenseRetriever(embedder, store)`: indexes chunks in a vector store and returns the
     nearest ones for a query.
   - `BM25Retriever(k1=1.2, b=0.75)`: Okapi BM25 over an in-memory inverted index. Tokens are
@@ -131,11 +132,10 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 
 ## Planned (not implemented yet)
 
-An approximate HNSW index for the pgvector store (measured against exact search), a connection
-pool for `serve`, pgvector for `evaluate`, document-level metadata filters, a recorded run of a
-reranking model (measured against the lexical baseline), judged groundedness and relevance of
-answers, streaming and token-aware context budgets for generation, ingestion over HTTP and Docker
-packaging.
+An approximate HNSW index for the pgvector store (measured against exact search), a connection pool
+for `serve`, pgvector for `evaluate`, a recorded run of a reranking model (measured against the
+lexical baseline), judged groundedness and relevance of answers, streaming and token-aware context
+budgets for generation, ingestion over HTTP and Docker packaging.
 
 ## Setup
 
@@ -230,9 +230,11 @@ $env:RAG_GENERATION__MODEL = "llama3.1:8b"
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\corpus "What happens to a job when its worker process dies mid-task?"
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --retriever hybrid --top-k 8
 .venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --reranker lexical_coverage --rerank-depth 20
+.venv\Scripts\python -m rag_system ask benchmarks\driftwood\v2\corpus "What does error E2017 mean?" --filter source=error-codes.md
 ```
 
-`ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`,
+`--filter KEY=VALUE` (repeatable) answers only from matching passages; the keys are those of the HTTP
+API's [`filters`](#serving-over-http). `ask` prints the answer, then one line per cited passage (`[n] source  chars start-end  chunk id`,
 with `page 3` or `pages 3-4` after the source for a PDF)
 and warnings for markers that name no passage, answers without citations, and passages dropped
 over the budget. It exits with code 2 and a one-line message when no chat model is configured
@@ -294,8 +296,15 @@ Interactive API documentation is at `/docs`.
 Invoke-RestMethod http://127.0.0.1:8000/search -Method Post -ContentType application/json -Body '{"query": "What does E2017 mean?", "top_k": 3}'
 ```
 
-`filters` are exact matches on chunk metadata (for example `heading_path` with the markdown
-chunker) or on `document_id`. Every error has the same shape:
+`filters` are exact matches, and all of them must hold. They apply to the document (`source` and
+`title` as responses show them, `media_type` such as `text/html`, or `document_id`) or to chunk
+metadata (`heading_path` with the markdown chunker):
+
+```powershell
+Invoke-RestMethod http://127.0.0.1:8000/search -Method Post -ContentType application/json -Body '{"query": "worker error", "filters": {"source": "error-codes.md"}}'
+```
+
+Every error has the same shape:
 
 ```json
 {"error": {"type": "chat_model_unavailable", "message": "The chat model server could not be reached.", "request_id": "e2e-1", "fields": []}}

@@ -5,6 +5,7 @@ from pathlib import Path
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from rag_system.documents import document_title, source_label
 from rag_system.models import Chunk, Document, PageRange
 from rag_system.storage.base import SearchHit
 
@@ -51,20 +52,6 @@ def render_passage(passage: ContextPassage) -> str:
     return f"{header}\n{passage.chunk.text}"
 
 
-def source_label(source: str, root: Path | None) -> str:
-    """``source`` relative to ``root`` when it lies under it, else ``source`` unchanged.
-
-    Relative labels keep the prompt short and keep local absolute paths out of requests to a
-    hosted model.
-    """
-    if root is None:
-        return source
-    try:
-        return Path(source).relative_to(root.resolve()).as_posix()
-    except ValueError:
-        return source
-
-
 def build_passages(
     hits: Sequence[SearchHit],
     documents: Mapping[str, Document],
@@ -84,7 +71,6 @@ def build_passages(
                 f"chunk {hit.chunk.id} belongs to document {hit.chunk.document_id}, "
                 "which is not in the documents mapping"
             )
-        title = document.metadata.get("title")
         passages.append(
             ContextPassage(
                 rank=rank,
@@ -92,7 +78,7 @@ def build_passages(
                 score=hit.score,
                 source=document.source,
                 label=source_label(document.source, source_root),
-                title=title if isinstance(title, str) and title.strip() else None,
+                title=document_title(document),
                 pages=document.pages_of(hit.chunk.start, hit.chunk.end),
             )
         )

@@ -31,8 +31,8 @@ class SearchRequest(_Body):
     top_k: TopK = 5
     filters: Metadata = Field(
         default_factory=dict,
-        description="Exact-match conditions on chunk metadata (for example heading_path), or on "
-        "document_id. Every condition must hold.",
+        description="Exact-match conditions, all of which must hold: on the document (source, "
+        "title, media_type, document_id) or on chunk metadata (for example heading_path).",
     )
 
 
