@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-21 (session 19)
+Last updated: 2026-12-21 (session 20)
 
 ## Objective
 
@@ -65,6 +65,7 @@ src/rag_system/
                    | evaluate-answers <corpus> <dataset> [--output report.json]
                    | serve <corpus> [--host --port + chunking / retriever / reranker options]
                    | index <corpus> [chunking options] (pgvector backend only)
+                   | collections [--drop NAME --yes] (pgvector backend only)
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
@@ -227,12 +228,20 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   dataset hashes, chunking, retrieval, reranking, embedding, model, retriever and generation settings
   match and the scored queries are the dataset's first ones. `AnswerReport.resumed_queries` records it.
   13 new test cases; ADR 0015, decision 7.
+- 2026-12-21 (session 20): `collections` command. `list_collections` and `drop_collection` in
+  `storage/pgvector.py` read the registry without creating anything (an older registry without the
+  chunking column still lists); the drop takes the setup advisory lock and removes table and
+  registration in one transaction, also when one of the two is already gone. `collections` lists name,
+  chunk count, embedding model and chunking (the configured one marked `*`); `--drop NAME` alone prints
+  what it would delete and exits 2, `--drop NAME --yes` deletes. 13 new test cases (6 without a
+  database, 7 against pgvector in CI); the SQL was also run by hand on a throwaway local PostgreSQL 16
+  without pgvector. ADR 0013, decision 3 updated.
 
 ## Remaining tasks
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
 - An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
-  `evaluate`; a way to drop or rebuild a collection from the CLI.
+  `evaluate`.
 - Judged groundedness and relevance of answers (needs a judge model).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
@@ -310,7 +319,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   0012). One connection per store, shared by `serve`'s worker threads (psycopg serializes them), no
   pool; no ANN index.
 - A pgvector collection is bound to one embedding model and one chunking; other settings need
-  another `RAG_STORAGE__COLLECTION` (no CLI command drops or rebuilds a collection). Running `index`
+  another `RAG_STORAGE__COLLECTION`, or `collections --drop` and a new `index` (no `--replace`). Running `index`
   while `serve` is up can make it return chunks of files it did not load; restart `serve` after
   re-indexing. Collections created before the chunking column record the chunking of the first
   opener that states one.
@@ -318,6 +327,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-21 (session 20): `pytest` 790 passed and 34 skipped (pgvector, Docker Desktop not running; CI
+runs them, the 7 new `collections` database tests included); ruff, ruff format, mypy (65 source files)
+clean. No live model run.
 
 2026-12-21 (session 19): `pytest` 784 passed and 27 skipped (pgvector, Docker Desktop not running; CI
 runs them); ruff, ruff format, mypy (65 source files) clean. No live model run.
@@ -464,10 +477,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 ## Exact next step
 
 (Carried over from session 14: Docker Desktop was not running on 2026-12-19, 2026-12-20 or 2026-12-21,
-and an image that nobody has built is not worth committing. Without Docker, take this instead: a
-`collections` command that lists the pgvector collections with their chunk counts and embedder, and
-drops one by name after a confirmation flag, so a stale collection can be removed without SQL. Test it
-against the pgvector suite that CI runs.)
+and an image that nobody has built is not worth committing. The `collections` command, the previous
+fallback, is done. Without Docker, take this instead: a small connection pool for `serve` (psycopg_pool,
+in the `pgvector` extra), so concurrent `/search` requests stop queuing on one connection; size from
+`RAG_STORAGE__POOL_SIZE`, closed on shutdown, `StorageUnavailableError` on a pool timeout; covered by
+a CI pgvector test that runs requests from several threads.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

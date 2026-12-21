@@ -157,7 +157,7 @@ The pgvector store and its tests need a PostgreSQL with pgvector. `compose.yaml`
 ```powershell
 docker compose up -d --wait
 $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
-.venv\Scripts\python -m pytest tests/test_storage_pgvector.py tests/test_cli_index.py
+.venv\Scripts\python -m pytest tests/test_storage_pgvector.py tests/test_cli_index.py tests/test_cli_collections.py
 ```
 
 ## Configuration
@@ -337,6 +337,10 @@ $env:RAG_STORAGE__COLLECTION = "driftwood_v2_md300"
 .venv\Scripts\python -m rag_system index benchmarks\driftwood\v2\corpus --strategy markdown --chunk-size 300 --chunk-overlap 50
 # added 0, already stored 93, removed 0
 .venv\Scripts\python -m rag_system serve benchmarks\driftwood\v2\corpus --retriever hybrid --strategy markdown --chunk-size 300 --chunk-overlap 50
+
+# List the collections (* = RAG_STORAGE__COLLECTION), then drop one; --drop alone only says what it would delete
+.venv\Scripts\python -m rag_system collections
+.venv\Scripts\python -m rag_system collections --drop driftwood_v2_md300 --yes
 ```
 
 - `index` embeds only the chunks the collection does not hold (by chunk id) and removes stored
@@ -353,6 +357,10 @@ $env:RAG_STORAGE__COLLECTION = "driftwood_v2_md300"
   database. `evaluate` always uses the exact in-memory store (recorded benchmark rows stay
   comparable) and says so when the backend is `pgvector`.
 - Chunk ids hash the absolute source path, so a corpus moved to another folder is indexed again.
+- `collections` lists each collection with its chunk count, embedding model and chunking.
+  `collections --drop NAME --yes` deletes its table and registration in one transaction; without
+  `--yes` it prints what it would delete and exits with code 2. To change the settings of a
+  collection, drop it and run `index` again, or use another name.
 
 ## Evaluating retrieval
 

@@ -48,6 +48,15 @@ CLI reports with exit code 2 and the advice to use another `RAG_STORAGE__COLLECT
 less useful out-of-date error. Dropping and rebuilding a collection is left to the user (or a new
 name); there is no `--replace` option yet.
 
+(Changed on 2026-12-21: a `collections` command lists every collection with its chunk count,
+embedding model and chunking, and `collections --drop NAME --yes` deletes one, so a stale
+collection no longer needs SQL. Without `--yes` it only prints what it would delete and exits
+with code 2, because a dropped collection costs a full re-embedding. Both read the registry
+without creating anything, so they work on a database `index` has never touched; the drop takes
+the same advisory lock as collection setup and removes the table and the registration in one
+transaction, including a registration whose table is already gone or a table left without one.
+There is still no `--replace` on `index`: drop, then index again.)
+
 ### 4. Only dense vectors come from the database
 
 The commands still read and chunk the corpus files at start. They need the documents anyway

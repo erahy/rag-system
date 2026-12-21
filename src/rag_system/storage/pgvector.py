@@ -15,6 +15,7 @@ import json
 import math
 from collections.abc import Collection, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass
 from types import TracebackType
 from typing import Any, Final, Self, cast
 
@@ -34,11 +35,32 @@ from rag_system.storage.base import (
     StorageUnavailableError,
 )
 
-__all__ = ["MAX_DIMENSIONS", "PgVectorStore", "StorageUnavailableError"]
+__all__ = [
+    "MAX_DIMENSIONS",
+    "CollectionInfo",
+    "PgVectorStore",
+    "StorageUnavailableError",
+    "drop_collection",
+    "list_collections",
+]
 
 MAX_DIMENSIONS: Final = 16000
 """pgvector's limit for the ``vector`` type."""
 CONNECT_TIMEOUT_SECONDS: Final = 10
+_SETUP_LOCK: Final = "SELECT pg_advisory_xact_lock(hashtext('rag_system_setup'))"
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionInfo:
+    """One registered collection, as :func:`list_collections` reports it."""
+
+    name: str
+    model_name: str
+    dimensions: int
+    chunking: str | None
+    """The recorded chunking description, ``None`` if the collection never recorded one."""
+    chunks: int | None
+    """Stored chunks; ``None`` when the registration has no table (a half-dropped collection)."""
 
 
 class PgVectorStore:
@@ -237,7 +259,7 @@ class PgVectorStore:
     def _set_up(self) -> None:
         with self._conn.transaction():
             # Serializes concurrent first-time setup of the same database.
-            self._conn.execute("SELECT pg_advisory_xact_lock(hashtext('rag_system_setup'))")
+            self._conn.execute(_SETUP_LOCK)
             self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
             self._conn.execute(
                 "CREATE TABLE IF NOT EXISTS rag_collections ("
@@ -293,6 +315,82 @@ class PgVectorStore:
         if norm == 0.0:
             return [0.0] * self._dimensions
         return [value / norm for value in vector]
+
+
+def list_collections(conninfo: str) -> list[CollectionInfo]:
+    """Every registered collection with its chunk count, by name. Creates and changes nothing.
+
+    Raises:
+        StorageUnavailableError: the database cannot be reached.
+    """
+    with _connect(conninfo) as conn, _reachable():
+        if not _registry_exists(conn):
+            return []
+        # to_jsonb: an older registry without the chunking column still lists.
+        rows = conn.execute("SELECT to_jsonb(c) FROM rag_collections c ORDER BY name").fetchall()
+        collections: list[CollectionInfo] = []
+        for (row,) in rows:
+            name = str(row["name"])
+            collections.append(
+                CollectionInfo(
+                    name=name,
+                    model_name=str(row["model_name"]),
+                    dimensions=int(row["dimensions"]),
+                    chunking=row.get("chunking"),
+                    chunks=_count_chunks(conn, name),
+                )
+            )
+    return collections
+
+
+def drop_collection(conninfo: str, name: str) -> int | None:
+    """Delete a collection's table and registration in one transaction.
+
+    Returns how many chunks it held (0 for a registration without a table), or ``None`` when no
+    collection of that name exists, in which case nothing is changed.
+
+    Raises:
+        ValueError: ``name`` is not a valid collection name.
+        StorageUnavailableError: the database cannot be reached.
+    """
+    check_collection_name(name)
+    with _connect(conninfo) as conn, _reachable(), conn.transaction():
+        conn.execute(_SETUP_LOCK)  # not while another process sets the same collection up
+        registered = _registry_exists(conn) and (
+            conn.execute("SELECT 1 FROM rag_collections WHERE name = %s", (name,)).fetchone()
+            is not None
+        )
+        chunks = _count_chunks(conn, name)
+        if not registered and chunks is None:
+            return None
+        conn.execute(
+            sql.SQL("DROP TABLE IF EXISTS {}").format(sql.Identifier(f"rag_chunks_{name}"))
+        )
+        if registered:
+            conn.execute("DELETE FROM rag_collections WHERE name = %s", (name,))
+    return chunks or 0
+
+
+def _connect(conninfo: str) -> psycopg.Connection[tuple[Any, ...]]:
+    try:
+        return psycopg.connect(conninfo, autocommit=True, connect_timeout=CONNECT_TIMEOUT_SECONDS)
+    except psycopg.OperationalError as error:
+        raise StorageUnavailableError(f"cannot connect to PostgreSQL: {error}") from error
+
+
+def _registry_exists(conn: psycopg.Connection[tuple[Any, ...]]) -> bool:
+    row = conn.execute("SELECT to_regclass('rag_collections') IS NOT NULL").fetchone()
+    return bool(row and row[0])
+
+
+def _count_chunks(conn: psycopg.Connection[tuple[Any, ...]], name: str) -> int | None:
+    """Rows in ``rag_chunks_<name>``, ``None`` if that table does not exist."""
+    table = f"rag_chunks_{name}"
+    found = conn.execute("SELECT to_regclass(quote_ident(%s)) IS NOT NULL", (table,)).fetchone()
+    if not (found and found[0]):
+        return None
+    row = conn.execute(sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table))).fetchone()
+    return int(row[0]) if row else 0
 
 
 @contextmanager

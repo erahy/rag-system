@@ -25,7 +25,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TextIO
+from typing import TYPE_CHECKING, TextIO
 
 import uvicorn
 from pydantic import ValidationError
@@ -44,6 +44,7 @@ from rag_system.config import (
     Settings,
     StorageBackend,
     StorageSettings,
+    check_collection_name,
 )
 from rag_system.corpus_index import (
     CollectionOutOfDateError,
@@ -97,6 +98,9 @@ from rag_system.storage import (
     VectorStore,
     build_store,
 )
+
+if TYPE_CHECKING:
+    from rag_system.storage.pgvector import CollectionInfo
 
 EXIT_OK = 0
 EXIT_FAILURES = 1
@@ -233,6 +237,22 @@ def _parser() -> argparse.ArgumentParser:
     )
     index.add_argument("corpus", type=Path, help="Directory of documents to index.")
     _add_chunking_options(index)
+
+    collections = commands.add_parser(
+        "collections",
+        help="List the pgvector collections, or drop one.",
+        description=(
+            "Needs RAG_STORAGE__BACKEND=pgvector and RAG_STORAGE__DATABASE_URL. Without options, "
+            "lists every collection with its chunk count, embedding model and chunking; the one "
+            "RAG_STORAGE__COLLECTION selects is marked with *. --drop NAME deletes a collection "
+            "and its vectors, which index can rebuild from the corpus; it only says what it would "
+            "delete unless --yes is given too."
+        ),
+    )
+    collections.add_argument("--drop", metavar="NAME", help="Collection to delete.")
+    collections.add_argument(
+        "--yes", action="store_true", help="Confirm --drop: delete without asking again."
+    )
     return parser
 
 
@@ -805,6 +825,102 @@ def _index(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
+def _collections(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    try:
+        settings = Settings()
+    except ValidationError as exc:
+        print(f"error: invalid settings:\n{exc}", file=err)
+        return EXIT_USAGE
+    if args.yes and args.drop is None:
+        print("error: --yes confirms --drop NAME; nothing to confirm", file=err)
+        return EXIT_USAGE
+    storage = settings.storage
+    if storage.backend is StorageBackend.MEMORY:
+        print(
+            "error: collections live in pgvector; set RAG_STORAGE__BACKEND=pgvector and "
+            "RAG_STORAGE__DATABASE_URL (the memory backend keeps nothing between runs)",
+            file=err,
+        )
+        return EXIT_USAGE
+    if args.drop is not None:
+        try:
+            check_collection_name(args.drop)
+        except ValueError as exc:
+            print(f"error: {exc}", file=err)
+            return EXIT_USAGE
+    assert storage.database_url is not None  # enforced by StorageSettings
+    conninfo = storage.database_url.get_secret_value()
+    try:
+        # Imported here: psycopg is an optional extra.
+        from rag_system.storage.pgvector import drop_collection, list_collections
+    except ImportError:
+        print(
+            "error: the pgvector backend needs psycopg; install the 'pgvector' extra "
+            "(pip install -e '.[pgvector]')",
+            file=err,
+        )
+        return EXIT_USAGE
+    try:
+        found = list_collections(conninfo)
+        if args.drop is None:
+            _print_collections(found, storage.collection, out)
+            return EXIT_OK
+        target = next((info for info in found if info.name == args.drop), None)
+        if not args.yes:
+            if target is None:
+                print(f"error: there is no collection {args.drop!r}", file=err)
+                return EXIT_USAGE
+            print(
+                f"would drop collection {target.name} ({_chunk_count(target.chunks)}, "
+                f"{target.model_name}); run again with --yes to drop it",
+                file=err,
+            )
+            return EXIT_USAGE
+        dropped = drop_collection(conninfo, args.drop)
+    except StorageError as exc:
+        return _report_storage_error(exc, None, err)
+    if dropped is None:
+        print(f"error: there is no collection {args.drop!r}", file=err)
+        return EXIT_USAGE
+    print(f"dropped collection {args.drop} ({_chunk_count(dropped)})", file=out)
+    return EXIT_OK
+
+
+def _print_collections(found: Sequence[CollectionInfo], selected: str, out: TextIO) -> None:
+    if not found:
+        print("no collections (python -m rag_system index CORPUS creates one)", file=out)
+        return
+    rows = [
+        (
+            f"{'*' if info.name == selected else ' '} {info.name}",
+            "no table" if info.chunks is None else str(info.chunks),
+            f"{info.model_name} ({info.dimensions} dims)",
+            _describe_chunking(info.chunking),
+        )
+        for info in found
+    ]
+    header = ("  collection", "chunks", "embedding model", "chunking")
+    widths = [max(len(row[column]) for row in (header, *rows)) for column in range(3)]
+    for name, chunks, model, chunking in (header, *rows):
+        line = f"{name:<{widths[0]}}  {chunks:>{widths[1]}}  {model:<{widths[2]}}  {chunking}"
+        print(line.rstrip(), file=out)
+
+
+def _chunk_count(chunks: int | None) -> str:
+    return "no table" if chunks is None else f"{chunks} chunk{'' if chunks == 1 else 's'}"
+
+
+def _describe_chunking(signature: str | None) -> str:
+    """``strategy size/overlap`` from a recorded chunking signature, else the text as stored."""
+    if signature is None:
+        return "not recorded"
+    try:
+        chunking = ChunkingSettings.model_validate_json(signature)
+    except ValidationError:
+        return signature
+    return f"{chunking.strategy.value} {chunking.chunk_size}/{chunking.chunk_overlap}"
+
+
 def _print_index_report(
     report: IndexReport,
     collection: str,
@@ -951,4 +1067,6 @@ def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return _serve(args, out, err)
     if args.command == "index":
         return _index(args, out, err)
+    if args.command == "collections":
+        return _collections(args, out, err)
     raise AssertionError(f"unhandled command {args.command!r}")
