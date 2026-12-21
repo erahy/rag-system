@@ -8,7 +8,9 @@ from rag_system.evaluation.answers import (
     AnswerRunError,
     AnswerRunInterrupted,
     AnswerRunStoppedError,
+    ResumeMismatchError,
     evaluate_answers,
+    resume_problem,
     score_answer,
 )
 from rag_system.evaluation.dataset import (
@@ -48,6 +50,7 @@ __all__ = [
     "ExperimentError",
     "ExperimentRecord",
     "QueryEvaluation",
+    "ResumeMismatchError",
     "RetrievalReport",
     "append_record",
     "evaluate_answers",
@@ -59,6 +62,7 @@ __all__ = [
     "precision_at_k",
     "recall_at_k",
     "reciprocal_rank",
+    "resume_problem",
     "run_experiment",
     "score_answer",
 ]

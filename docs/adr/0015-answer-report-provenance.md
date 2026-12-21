@@ -34,10 +34,21 @@ it, because the run raised instead of returning.
    interrupt. The query in progress is left out rather than counted as failed. The command prints and
    writes the report and exits 130, the shell convention; the other commands now exit the same way
    instead of with a traceback, except `serve`, whose shutdown uvicorn handles.
+7. **A partial report can be resumed** (2026-12-21). `evaluate_answers(resume_from=...)` and
+   `evaluate-answers --resume REPORT` keep its answers and ask only the rest of the dataset. Answers
+   are mixed only when everything that shapes them is equal: corpus and dataset hashes, chunking,
+   retrieval, reranking, embedding, model, retriever, `top_k`, context budget and temperature, and the
+   partial report's queries are the first ones of the dataset, in order. Anything else is a
+   `ResumeMismatchError` (exit 2) before the first call. Failed answers at the end of the partial report
+   are dropped and asked again, since they are usually what stopped it; earlier failures stay, as they
+   would in an uninterrupted run. The report records `resumed_queries`, and a resumed complete report is
+   comparable like any other.
 
 ## Consequences
 
-- A partial report cannot be resumed: the run starts again from the first query.
+- A resumed report can mix answers from two sessions of the same model server; if the server's model
+  was replaced under the same name in between, nothing detects it. (Before 2026-12-21 a partial report
+  could not be resumed at all.)
 - `stopped` and the error of a failed query are the exception's text, which can name a host.
 - Only SIGINT is handled; a killed process still loses its answers.
 - All of this is tested with scripted replies; no real model has produced a report.

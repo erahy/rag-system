@@ -7,7 +7,8 @@ wording is correct: a wrong sentence citing the right passage scores full marks.
 A report can carry an :class:`AnswerRun` (corpus and dataset fingerprints and the retrieval setup),
 so two reports can be checked for comparability before their scores are compared. A run stopped by
 a server that went away raises :class:`AnswerRunStoppedError` with the report of what was scored,
-and one stopped with Ctrl+C raises :class:`AnswerRunInterrupted` with the same.
+and one stopped with Ctrl+C raises :class:`AnswerRunInterrupted` with the same. Such a partial
+report can be passed back as ``resume_from`` to finish the dataset without asking its queries again.
 """
 
 from collections.abc import Callable, Mapping, Sequence
@@ -135,6 +136,12 @@ class AnswerReport(BaseModel):
         description="What ended the run early: an error, or ``interrupted``; ``queries`` then "
         "covers only the first part of the dataset. None for a complete run.",
     )
+    resumed_queries: int = Field(
+        default=0,
+        ge=0,
+        description="How many of the first ``queries`` were taken from an earlier partial report "
+        "instead of being asked in this run.",
+    )
     model: str
     retriever: str
     top_k: int
@@ -170,6 +177,11 @@ class AnswerReport(BaseModel):
         for name in ("queries", "cited", "uncited", "declined", "failed", *_MEANS):
             first, second, third = (_cell(getattr(group, name)) for group in groups)
             lines.append(f"  {name:<22}{first:>10}{second:>12}{third:>10}")
+        if self.resumed_queries:
+            lines.append(
+                f"  resumed: the first {self.resumed_queries} queries come from an earlier "
+                "partial run"
+            )
         if self.stopped is not None:
             total = "" if self.run is None else f" of {self.run.dataset.queries}"
             lines.append(
@@ -189,6 +201,10 @@ class AnswerRunStoppedError(Exception):
         super().__init__(f"stopped after {len(report.queries)} queries: {error}")
         self.report = report
         self.error = error
+
+
+class ResumeMismatchError(ValueError):
+    """A partial report cannot be resumed with this dataset, corpus, model or settings."""
 
 
 class AnswerRunInterrupted(KeyboardInterrupt):
@@ -211,8 +227,13 @@ def evaluate_answers(
     *,
     source_root: Path | None = None,
     run: AnswerRun | None = None,
+    resume_from: AnswerReport | None = None,
 ) -> AnswerReport:
     """Answer and score every query, in order.
+
+    With ``resume_from``, a partial report of the same corpus, dataset, model and settings (see
+    :func:`resume_problem`), its answers are kept and only the rest of the dataset is asked.
+    Failed answers at its end are asked again: they are usually what stopped it.
 
     A query whose request fails or whose reply is unusable is recorded as ``failed`` and the run
     goes on, so one timeout does not waste a long run. ``MAX_CONSECUTIVE_PROVIDER_ERRORS`` provider
@@ -221,6 +242,7 @@ def evaluate_answers(
 
     Raises:
         ValueError: ``dataset`` is empty.
+        ResumeMismatchError: ``resume_from`` does not belong to this run.
         AnswerRunStoppedError: such an error ended the run after at least one scored answer.
         AnswerRunInterrupted: Ctrl+C after at least one scored answer; the query in progress is
             left out. Before that, the plain ``KeyboardInterrupt`` goes through.
@@ -230,6 +252,22 @@ def evaluate_answers(
     if not dataset:
         raise ValueError("dataset must not be empty")
     evaluations: list[AnswerEvaluation] = []
+    if resume_from is not None:
+        problem = resume_problem(
+            resume_from,
+            dataset,
+            run=run,
+            model=chat_model.model_name,
+            retriever=retriever.name,
+            settings=settings,
+        )
+        if problem is not None:
+            raise ResumeMismatchError(f"cannot resume from this report: {problem}")
+        evaluations = list(resume_from.queries)
+        while evaluations and evaluations[-1].outcome == "failed":
+            evaluations.pop()
+    resumed = len(evaluations)
+    remaining = dataset[resumed:]
 
     def report(stopped: str | None = None) -> AnswerReport:
         return AnswerReport(
@@ -240,6 +278,7 @@ def evaluate_answers(
             top_k=settings.top_k,
             context_char_budget=settings.context_char_budget,
             temperature=settings.temperature,
+            resumed_queries=resumed,
             overall=_group(evaluations, lambda _: True),
             evidence_in_context=_group(evaluations, lambda e: e.evidence_in_context is True),
             evidence_missing=_group(evaluations, lambda e: e.evidence_in_context is False),
@@ -250,7 +289,7 @@ def evaluate_answers(
         return any(evaluation.outcome != "failed" for evaluation in evaluations)
 
     provider_errors = 0
-    for query in dataset:
+    for query in remaining:
         try:
             answer = generate_answer(
                 query.query, retriever, chat_model, documents, settings, source_root=source_root
@@ -258,7 +297,7 @@ def evaluate_answers(
         except ChatProviderError as error:
             provider_errors += 1
             evaluations.append(_failed(query, error))
-            if provider_errors in (MAX_CONSECUTIVE_PROVIDER_ERRORS, len(dataset)):
+            if provider_errors in (MAX_CONSECUTIVE_PROVIDER_ERRORS, len(remaining)):
                 if scored_any():
                     raise AnswerRunStoppedError(report(_describe(error)), error) from error
                 raise
@@ -277,6 +316,50 @@ def evaluate_answers(
             provider_errors = 0
             evaluations.append(score_answer(query, answer))
     return report()
+
+
+def resume_problem(
+    partial: AnswerReport,
+    dataset: Sequence[EvalQuery],
+    *,
+    run: AnswerRun | None,
+    model: str,
+    retriever: str,
+    settings: GenerationSettings,
+) -> str | None:
+    """Why ``partial`` cannot be continued by this run; None when it can.
+
+    Answers are only mixed when everything that shapes them is the same: corpus and dataset
+    content, chunking, retrieval, reranking, embeddings, model, retriever and generation settings.
+    The time of the run and the package version may differ.
+    """
+    if partial.stopped is None:
+        return "it is a complete report, not a partial one"
+    if partial.run is None or run is None:
+        return "a resumed run needs both runs described (corpus and dataset fingerprints)"
+    mismatches = [
+        name
+        for name, before, now in (
+            ("corpus", partial.run.corpus.sha256, run.corpus.sha256),
+            ("dataset", partial.run.dataset.sha256, run.dataset.sha256),
+            ("chunking", partial.run.chunking, run.chunking),
+            ("retrieval", partial.run.retrieval, run.retrieval),
+            ("reranking", partial.run.reranking, run.reranking),
+            ("embedding", partial.run.embedding, run.embedding),
+            ("model", partial.model, model),
+            ("retriever", partial.retriever, retriever),
+            ("top_k", partial.top_k, settings.top_k),
+            ("context_char_budget", partial.context_char_budget, settings.context_char_budget),
+            ("temperature", partial.temperature, settings.temperature),
+        )
+        if before != now
+    ]
+    if mismatches:
+        return "it differs in " + ", ".join(mismatches)
+    scored = [evaluation.query_id for evaluation in partial.queries]
+    if scored != [query.id for query in dataset[: len(scored)]]:
+        return "its queries are not the first queries of the dataset, in order"
+    return None
 
 
 def score_answer(query: EvalQuery, answer: Answer) -> AnswerEvaluation:

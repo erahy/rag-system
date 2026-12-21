@@ -410,6 +410,18 @@ scored until then is still printed and written, marked `PARTIAL` (exit code 1, o
 been scored because the chat server or the database could not be reached). Ctrl+C does the same and
 exits with 130; the question in progress is left out.
 
+A partial report written with `--output` can be finished later instead of started again:
+
+```bash
+python -m rag_system evaluate-answers benchmarks/driftwood/corpus benchmarks/driftwood/queries.jsonl \
+    --resume report.json --output report.json
+```
+
+Its answers are kept and only the rest of the dataset is asked; failed answers at its end, usually
+what stopped it, are asked again. The corpus and dataset content, chunking, retrieval, reranking,
+embedding, model and generation settings must all be the same, or the command refuses (exit code 2)
+before any question is asked. The finished report says how many queries it took from the earlier run.
+
 The report also records what it was measured on: content fingerprints of the corpus and the dataset
 (the same ones as in the retrieval records), chunking, retrieval, reranking and embedding settings.
 `AnswerReport.comparable_with` uses them: two reports are comparable when both runs are complete and

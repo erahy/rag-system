@@ -9,7 +9,8 @@
   numbered citations.
 - ``python -m rag_system evaluate-answers <corpus> <dataset>``: ask the chat model every query of
   a judged dataset and score the citations against the judged evidence. A run that loses its server
-  part-way, or is stopped with Ctrl+C, still prints and writes what it scored, marked as partial.
+  part-way, or is stopped with Ctrl+C, still prints and writes what it scored, marked as partial;
+  ``--resume`` continues such a partial report instead of starting again.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
   and ``/ask`` over HTTP until interrupted, logging JSON lines to stderr.
 - ``python -m rag_system index <corpus>``: embed a corpus into the pgvector collection that
@@ -64,6 +65,7 @@ from rag_system.evaluation import (
     EvalQuery,
     ExperimentError,
     ExperimentRecord,
+    ResumeMismatchError,
     append_record,
     evaluate_answers,
     load_dataset,
@@ -191,6 +193,14 @@ def _parser() -> argparse.ArgumentParser:
     _add_generation_options(answers)
     answers.add_argument(
         "--output", type=Path, help="Write the full report, answers included, to this JSON file."
+    )
+    answers.add_argument(
+        "--resume",
+        type=Path,
+        metavar="REPORT",
+        help="Continue the partial report in this JSON file (written by --output after a stop or "
+        "Ctrl+C): keep its answers and ask only the rest. Corpus, dataset, model and settings "
+        "must be the same. It may be the --output file.",
     )
 
     serve = commands.add_parser(
@@ -576,6 +586,11 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     except DatasetError as exc:
         print(f"error: {exc}", file=err)
         return EXIT_USAGE
+    resume_from: AnswerReport | None = None
+    if args.resume is not None:
+        resume_from = _load_partial_report(args.resume, err)
+        if resume_from is None:
+            return EXIT_USAGE
     ready = _prepare_answering(args, err)
     if isinstance(ready, int):
         return ready
@@ -589,7 +604,11 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
             ready.generation,
             source_root=args.corpus,
             run=_describe_answer_run(args, ready, dataset),
+            resume_from=resume_from,
         )
+    except ResumeMismatchError as exc:
+        print(f"error: --resume {args.resume}: {exc}", file=err)
+        return EXIT_USAGE
     except AnswerRunStoppedError as exc:
         report, stopped_by = exc.report, exc.error
     except AnswerRunInterrupted as exc:
@@ -612,6 +631,20 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
         _report_run_error(stopped_by, args.corpus, err)
         return EXIT_FAILURES
     return EXIT_FAILURES if report.overall.failed else EXIT_OK
+
+
+def _load_partial_report(path: Path, err: TextIO) -> AnswerReport | None:
+    try:
+        return AnswerReport.model_validate_json(path.read_bytes())
+    except OSError as exc:
+        print(f"error: --resume {path}: {exc.strerror or exc}", file=err)
+    except ValidationError as exc:
+        print(
+            f"error: --resume {path} is not an evaluate-answers report "
+            f"({exc.error_count()} validation errors)",
+            file=err,
+        )
+    return None
 
 
 def _report_run_error(

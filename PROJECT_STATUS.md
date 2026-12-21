@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-20 (session 18)
+Last updated: 2026-12-21 (session 19)
 
 ## Objective
 
@@ -221,6 +221,12 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   the other commands exits 130 with one line instead of a traceback (`serve` still shuts down through
   uvicorn). 6 new test cases, two with a real
   SIGINT; ADR 0015, decision 6.
+- 2026-12-21 (session 19): resuming a partial answer run. `evaluate_answers(resume_from=...)` and
+  `evaluate-answers --resume REPORT` keep the partial report's answers and ask only the rest; trailing
+  failed answers are asked again. `resume_problem` refuses (exit 2, before any call) unless corpus and
+  dataset hashes, chunking, retrieval, reranking, embedding, model, retriever and generation settings
+  match and the scored queries are the dataset's first ones. `AnswerReport.resumed_queries` records it.
+  13 new test cases; ADR 0015, decision 7.
 
 ## Remaining tasks
 
@@ -237,7 +243,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   between machines and folders.
 - Answer evaluation scores citations, not wording: a false sentence citing the right passage scores
   full marks, and evidence the dataset does not list lowers citation precision. It has only scored
-  scripted replies. A partial report (lost server or Ctrl+C) cannot be resumed.
+  scripted replies. A resumed report can mix answers from two sessions; a model replaced on the server
+  under the same name in between is not detected.
 
 - HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); with
   the memory backend the index is rebuilt on every start (the pgvector backend reuses the stored
@@ -311,6 +318,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-21 (session 19): `pytest` 784 passed and 27 skipped (pgvector, Docker Desktop not running; CI
+runs them); ruff, ruff format, mypy (65 source files) clean. No live model run.
 
 2026-12-20 (session 18): `pytest` 771 passed and 27 skipped (pgvector, Docker Desktop not running; CI
 runs them); ruff, ruff format, mypy (65 source files) clean; benchmark replay unchanged. No live model
@@ -453,10 +463,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over from session 14: Docker Desktop was not running on 2026-12-19 or 2026-12-20, and an image
-that nobody has built is not worth committing. Without Docker, take this instead: let
-`evaluate-answers` resume from a partial report of the same corpus, dataset, model and settings, so that
-a long local run does not start again from the first query.)
+(Carried over from session 14: Docker Desktop was not running on 2026-12-19, 2026-12-20 or 2026-12-21,
+and an image that nobody has built is not worth committing. Without Docker, take this instead: a
+`collections` command that lists the pgvector collections with their chunk counts and embedder, and
+drops one by name after a confirmation flag, so a stale collection can be removed without SQL. Test it
+against the pgvector suite that CI runs.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

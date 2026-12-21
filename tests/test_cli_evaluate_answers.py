@@ -185,3 +185,52 @@ def test_an_output_path_that_cannot_be_written_is_refused_before_the_run(
     assert code == EXIT_USAGE
     assert "is a directory" in err
     assert model.calls == 0
+
+
+def test_resume_finishes_an_interrupted_run_in_the_same_report_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_model(monkeypatch, InterruptedChatModel(at=3))
+    output = tmp_path / "report.json"
+    assert run(str(CORPUS), str(DATASET), "--output", str(output))[0] == EXIT_INTERRUPTED
+    model = RepeatingChatModel("See [1].")
+    use_model(monkeypatch, model)
+
+    code, out, err = run(
+        str(CORPUS), str(DATASET), "--resume", str(output), "--output", str(output)
+    )
+
+    assert code == EXIT_OK, err
+    assert model.calls == 29
+    assert "resumed: the first 2 queries come from an earlier partial run" in out
+    report = AnswerReport.model_validate_json(output.read_text(encoding="utf-8"))
+    assert (report.stopped, report.resumed_queries, report.overall.queries) == (None, 2, 31)
+
+
+def test_resume_with_other_settings_is_refused_before_any_call(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_model(monkeypatch, InterruptedChatModel(at=3))
+    output = tmp_path / "report.json"
+    run(str(CORPUS), str(DATASET), "--output", str(output))
+    model = RepeatingChatModel("See [1].")
+    use_model(monkeypatch, model)
+
+    code, _, err = run(str(CORPUS), str(DATASET), "--top-k", "3", "--resume", str(output))
+
+    assert code == EXIT_USAGE
+    assert "cannot resume from this report: it differs in top_k" in err
+    assert model.calls == 0
+
+
+@pytest.mark.parametrize("content", [None, '{"not": "a report"}'])
+def test_a_resume_file_that_is_missing_or_not_a_report_is_a_usage_error(
+    tmp_path: Path, content: str | None
+) -> None:
+    path = tmp_path / "partial.json"
+    if content is not None:
+        path.write_text(content, encoding="utf-8")
+    code, _, err = run(str(CORPUS), str(DATASET), "--resume", str(path))
+    assert code == EXIT_USAGE
+    assert f"--resume {path}" in err
+    assert "RAG_GENERATION__MODEL" not in err, "checked before the model settings"

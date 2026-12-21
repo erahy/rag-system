@@ -13,6 +13,7 @@ from rag_system.evaluation import (
     AnswerRunInterrupted,
     AnswerRunStoppedError,
     EvalQuery,
+    ResumeMismatchError,
     evaluate_answers,
 )
 from rag_system.evaluation.experiment import CorpusFingerprint, DatasetFingerprint
@@ -84,14 +85,17 @@ def evaluate(
     *,
     top_k: int = 3,
     run: AnswerRun | None = None,
+    resume_from: AnswerReport | None = None,
+    model: "FlakyChatModel | None" = None,
 ) -> AnswerReport:
     return evaluate_answers(
         dataset,
         FixedRetriever(),
-        FlakyChatModel(replies),
+        model or FlakyChatModel(replies),
         {document.id: document for document in DOCUMENTS},
         GenerationSettings(top_k=top_k),
         run=run,
+        resume_from=resume_from,
     )
 
 
@@ -307,3 +311,86 @@ def test_summary_shows_undefined_means_as_a_dash() -> None:
     lines = {line.split()[0]: line.split()[1:] for line in summary.splitlines()[2:]}
     assert lines["queries"] == ["1", "1", "0"]
     assert lines["evidence_coverage"] == ["0.500", "0.500", "-"]
+
+
+# --- resuming a partial run --------------------------------------------------------------------
+
+
+def interrupted(
+    dataset: Sequence[EvalQuery], replies: Sequence[str | BaseException]
+) -> AnswerReport:
+    with pytest.raises(AnswerRunInterrupted) as raised:
+        evaluate(dataset, replies, run=described())
+    return raised.value.report
+
+
+def test_resuming_asks_only_the_rest_and_ends_with_a_complete_report() -> None:
+    partial = interrupted(many(4), ["Fine [1].", "Fine [2].", KeyboardInterrupt()])
+    model = FlakyChatModel(["Fine [1].", "Fine [1]."])
+
+    report = evaluate(many(4), [], run=described(), resume_from=partial, model=model)
+
+    assert model.calls == 2
+    assert [scored.query_id for scored in report.queries] == ["0", "1", "2", "3"]
+    assert report.queries[:2] == partial.queries
+    assert (report.stopped, report.resumed_queries, report.overall.cited) == (None, 2, 4)
+    assert "resumed: the first 2 queries come from an earlier partial run" in report.summary()
+    assert report.comparable_with(evaluate(many(4), ["Fine [1]."] * 4, run=described()))
+
+
+def test_failed_answers_at_the_end_of_a_partial_report_are_asked_again() -> None:
+    down = [ChatProviderError("down")] * 3
+    with pytest.raises(AnswerRunStoppedError) as raised:
+        evaluate(many(8), ["Fine [1].", ChatResponseError("cut"), "Fine [1].", *down])
+    partial = raised.value.report.model_copy(update={"run": described()})
+    model = FlakyChatModel(["Fine [1]."] * 5)
+
+    report = evaluate(many(8), [], run=described(), resume_from=partial, model=model)
+
+    assert model.calls == 5
+    assert report.resumed_queries == 3
+    assert [scored.outcome for scored in report.queries] == ["cited", "failed"] + ["cited"] * 6, (
+        "a failure before the last scored answer is kept"
+    )
+
+
+def test_ctrl_c_in_a_resumed_run_keeps_the_resumed_answers() -> None:
+    partial = interrupted(many(5), ["Fine [1].", KeyboardInterrupt()])
+    model = FlakyChatModel(["Fine [1].", KeyboardInterrupt()])
+    with pytest.raises(AnswerRunInterrupted) as raised:
+        evaluate(many(5), [], run=described(), resume_from=partial, model=model)
+    report = raised.value.report
+    assert (len(report.queries), report.resumed_queries, report.stopped) == (2, 1, "interrupted")
+
+
+@pytest.mark.parametrize(
+    ("change", "problem"),
+    [
+        ({"run": described(corpus="x")}, "it differs in corpus"),
+        ({"run": described(dataset="x")}, "it differs in dataset"),
+        ({"top_k": 2}, "it differs in top_k"),
+        ({"run": None}, "needs both runs described"),
+        ({"dataset": [*many(4)][::-1]}, "not the first queries of the dataset"),
+    ],
+)
+def test_a_partial_report_of_another_run_is_refused_before_any_call(
+    change: dict[str, object], problem: str
+) -> None:
+    partial = interrupted(many(4), ["Fine [1].", KeyboardInterrupt()])
+    model = FlakyChatModel([])
+    with pytest.raises(ResumeMismatchError, match=problem):
+        evaluate(
+            change.get("dataset", many(4)),  # type: ignore[arg-type]
+            [],
+            top_k=change.get("top_k", 3),  # type: ignore[arg-type]
+            run=change.get("run", described()),  # type: ignore[arg-type]
+            resume_from=partial,
+            model=model,
+        )
+    assert model.calls == 0
+
+
+def test_a_complete_report_cannot_be_resumed() -> None:
+    complete = evaluate(many(2), ["Fine [1]."] * 2, run=described())
+    with pytest.raises(ResumeMismatchError, match="complete report"):
+        evaluate(many(2), [], run=described(), resume_from=complete)
