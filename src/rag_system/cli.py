@@ -886,7 +886,7 @@ def _collections(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
     return EXIT_OK
 
 
-def _print_collections(found: Sequence[CollectionInfo], selected: str, out: TextIO) -> None:
+def _print_collections(found: Sequence["CollectionInfo"], selected: str, out: TextIO) -> None:
     if not found:
         print("no collections (python -m rag_system index CORPUS creates one)", file=out)
         return
