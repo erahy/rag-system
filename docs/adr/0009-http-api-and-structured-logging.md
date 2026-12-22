@@ -64,3 +64,18 @@ middleware, so its 500 would have neither the request id nor a log line with a s
 - FastAPI and uvicorn are runtime dependencies even for CLI-only use. `httpx2` is a development
   dependency because Starlette's test client has deprecated `httpx`.
 - `/ask` has been exercised with the scripted model and mocked HTTP only, not a live model.
+
+## Addendum (2026-12-22): request body limit
+
+The consequences above list "no body-size limit". FastAPI reads a whole body into memory before it
+validates it, so one large request could exhaust the process however short the allowed question is.
+
+- `BodyLimitMiddleware` answers 413 `request_too_large` above `RAG_API__MAX_BODY_BYTES` (default 64 KiB;
+  a 2000-character question takes at most 24 KB even when fully JSON-escaped). A `Content-Length` over
+  the limit is refused without reading the body; other bodies are counted as they arrive, because a
+  chunked request declares no length.
+- The middleware holds the body and passes it on once it is complete. Raising an error from inside the
+  endpoint's `receive` was rejected: FastAPI turns exceptions it meets there into its own 400.
+- It runs inside `RequestContextMiddleware`, so a refused request has a request id and a log line. The
+  response closes the connection, since the rest of the body is never read.
+- Authentication and rate limits are still out of scope.

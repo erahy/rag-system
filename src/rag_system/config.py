@@ -326,6 +326,22 @@ class StorageSettings(BaseModel):
         return self
 
 
+DEFAULT_MAX_BODY_BYTES: Final = 64 * 1024
+
+
+class ApiSettings(BaseModel):
+    """Limits of the HTTP API (``RAG_API__*``)."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    max_body_bytes: int = Field(
+        default=DEFAULT_MAX_BODY_BYTES,
+        ge=1024,
+        le=10 * 1024 * 1024,
+        description="Largest request body accepted; a larger one is answered with 413.",
+    )
+
+
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="RAG_",
@@ -336,6 +352,7 @@ class Settings(BaseSettings):
         frozen=True,
     )
 
+    api: ApiSettings = ApiSettings()
     chunking: ChunkingSettings = ChunkingSettings()
     embeddings: EmbeddingSettings = EmbeddingSettings()
     generation: GenerationSettings = GenerationSettings()

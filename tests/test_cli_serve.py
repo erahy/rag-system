@@ -133,3 +133,25 @@ def test_served_process_answers_over_http_and_logs_json(tmp_path: Path) -> None:
     (logged,) = [entry for entry in entries if entry.get("request_id") == "e2e-1"]
     assert (logged["message"], logged["path"], logged["status"]) == ("request", "/search", 200)
     assert logged["hits"] == 5
+
+
+def test_served_process_refuses_bodies_over_the_configured_limit(tmp_path: Path) -> None:
+    log_path = tmp_path / "stderr.log"
+    env = environment_without_rag_settings(RAG_API__MAX_BODY_BYTES="2048")
+    body = json.dumps({"query": "worker lease"}).encode().ljust(2049)
+
+    def chunks() -> Iterator[bytes]:
+        yield body[:1024]
+        yield body[1024:]
+
+    headers = {"Content-Type": "application/json"}
+    with serving(str(CORPUS), cwd=tmp_path, log_path=log_path, env=env) as client:
+        declared = client.post("/search", content=body, headers=headers)
+        chunked = client.post("/search", content=chunks(), headers=headers)
+        accepted = client.post("/search", content=body[:2048], headers=headers)
+
+    assert "Content-Length" not in chunked.request.headers
+    for refused in (declared, chunked):
+        assert refused.status_code == 413
+        assert refused.json()["error"]["type"] == "request_too_large"
+    assert accepted.status_code == 200, "the server goes on after refusing a request"

@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-22 (session 21)
+Last updated: 2026-12-22 (session 22)
 
 ## Objective
 
@@ -87,7 +87,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, not yet run on a real model; no judged groundedness or relevance) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
-| 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids; no ingestion endpoint, no metrics) |
+| 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
 | 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0017, CI badge, `compose.yaml` for pgvector; no app image) |
 
@@ -248,6 +248,13 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   fourth caller refused after 0.5 s, the store working again after a database restart. ADR 0013,
   decision 7.
 
+- 2026-12-22 (session 22): request body limit for `serve`. `BodyLimitMiddleware` answers 413
+  `request_too_large` above `RAG_API__MAX_BODY_BYTES` (new `ApiSettings`, default 64 KiB, 1 KiB to
+  10 MiB): a too large `Content-Length` without reading the body, a chunked body as soon as it grows
+  past the limit. It runs inside the request-context middleware, so a refusal has a request id and a
+  log line, and it closes the connection. 10 new test cases, one against a real `serve` process
+  (declared, chunked, then an accepted request). README, `.env.example`, ADR 0009 addendum.
+
 ## Remaining tasks
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
@@ -265,7 +272,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   scripted replies. A resumed report can mix answers from two sessions; a model replaced on the server
   under the same name in between is not detected.
 
-- HTTP API: no authentication, rate limit or body-size limit (binds to 127.0.0.1 by default); with
+- HTTP API: no authentication or rate limit (binds to 127.0.0.1 by default); with
   the memory backend the index is rebuilt on every start (the pgvector backend reuses the stored
   vectors but still reads and chunks the corpus, and rebuilds BM25); each `/ask` holds a worker thread for as long as
   the chat model takes; `/health` does not check the chat server; `/ask` has never had a live model
@@ -337,6 +344,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-22 (session 22): `pytest` 806 passed and 38 skipped (pgvector, Docker Desktop not running; CI
+runs them); ruff, ruff format, mypy (65 source files) clean. No live model run.
 
 2026-12-22 (session 21): `pytest` 796 passed and 38 skipped (pgvector, Docker Desktop not running; CI
 runs them, the 4 new pool tests included); ruff, ruff format, mypy (65 source files) clean. No live
@@ -491,13 +501,12 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 ## Exact next step
 
 (Carried over from session 14: Docker Desktop was not running on 2026-12-19 through 2026-12-22, and an
-image that nobody has built is not worth committing. The connection pool, the previous fallback, is
-done. Without Docker, take this instead: a request body limit for `serve`. Reject a body larger than
-`RAG_API__MAX_BODY_BYTES` (a new `ApiSettings` group; default 64 KiB) with 413 and the usual JSON error shape before it is read
-in full, in the ASGI middleware, for both a `Content-Length` that is too large and a chunked body that
-grows past it; covered by in-process tests and one real `serve` process; README security notes and
-ADR 0009 updated. The API's "no body-size limit" limitation goes away; authentication and rate limits
-stay out of scope.)
+image that nobody has built is not worth committing. The request body limit, the previous fallback, is
+done. Without Docker, take this instead: query and document prefixes for the OpenAI-compatible
+embedder, `RAG_EMBEDDINGS__QUERY_PREFIX` and `RAG_EMBEDDINGS__DOCUMENT_PREFIX` (default empty). Models
+such as nomic-embed-text and e5 expect them, so the first semantic run would be measured unfairly
+without them. The prefixes must be part of what a pgvector collection is bound to, so that vectors made
+with other prefixes are refused; cover both with mocked HTTP and an ADR addendum.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

@@ -1,5 +1,6 @@
 """The HTTP API over the Driftwood corpus. Answers come from a scripted, non-LLM model."""
 
+import asyncio
 import json
 import logging
 from collections.abc import Iterator, Sequence
@@ -10,9 +11,12 @@ import httpx
 import pytest
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
+from starlette.types import Message, Receive, Scope, Send
 
 from rag_system.api import create_app
+from rag_system.api.middleware import BodyLimitMiddleware
 from rag_system.config import (
+    ApiSettings,
     ChunkingSettings,
     ChunkingStrategy,
     GenerationSettings,
@@ -203,6 +207,95 @@ def test_malformed_json_is_an_invalid_request(client: TestClient) -> None:
     )
     assert response.status_code == 422
     assert response.json()["error"]["type"] == "invalid_request"
+
+
+def padded_search(size: int) -> bytes:
+    """A valid /search body of exactly ``size`` bytes (JSON allows trailing spaces)."""
+    return json.dumps({"query": "worker lease"}).encode().ljust(size)
+
+
+def in_chunks(body: bytes, sent: list[int]) -> Iterator[bytes]:
+    for start in range(0, len(body), 500):
+        sent.append(start)
+        yield body[start : start + 500]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_a_body_at_the_limit_is_accepted_and_one_byte_more_is_413(
+    index: CorpusIndex, chunked: bool, caplog: pytest.LogCaptureFixture
+) -> None:
+    client = TestClient(create_app(index, api=ApiSettings(max_body_bytes=2048)))
+
+    def post(size: int) -> httpx.Response:
+        body = padded_search(size)
+        headers = {"Content-Type": "application/json", "X-Request-ID": f"size-{size}"}
+        content = in_chunks(body, []) if chunked else body
+        response: httpx.Response = client.post("/search", content=content, headers=headers)
+        return response
+
+    accepted = post(2048)
+    assert accepted.status_code == 200
+    assert accepted.json()["hits"]
+
+    caplog.set_level(logging.INFO)
+    refused = post(2049)
+    assert refused.status_code == 413
+    assert refused.json()["error"] == {
+        "type": "request_too_large",
+        "message": "The request body is larger than 2048 bytes.",
+        "request_id": "size-2049",
+        "fields": [],
+    }
+    assert refused.headers["Connection"] == "close"
+    assert request_fields(caplog)["status"] == 413
+
+
+def run_body_limit(
+    messages: list[Message], headers: list[tuple[bytes, bytes]]
+) -> tuple[list[Message], list[Message], int]:
+    """Drive the middleware alone: what the app received, what was sent, messages left unread."""
+    received: list[Message] = []
+    sent: list[Message] = []
+    left = list(messages)
+
+    async def app(scope: Scope, receive: Receive, send: Send) -> None:
+        received.extend([await receive() for _ in messages])
+
+    async def receive() -> Message:
+        return left.pop(0)
+
+    async def send(message: Message) -> None:
+        sent.append(message)
+
+    scope: Scope = {"type": "http", "headers": headers}
+    asyncio.run(BodyLimitMiddleware(app, max_bytes=10)(scope, receive, send))
+    return received, sent, len(left)
+
+
+def body_part(body: bytes, *, more: bool) -> Message:
+    return {"type": "http.request", "body": body, "more_body": more}
+
+
+def test_a_declared_length_over_the_limit_is_refused_without_reading() -> None:
+    received, sent, unread = run_body_limit(
+        [body_part(b"x" * 11, more=False)], [(b"content-length", b"11")]
+    )
+    assert (received, sent[0]["status"], unread) == ([], 413, 1)
+
+
+def test_a_growing_body_is_refused_as_soon_as_it_passes_the_limit() -> None:
+    parts = [body_part(b"x" * 6, more=True) for _ in range(5)]
+    received, sent, unread = run_body_limit(parts, [])
+    assert (received, sent[0]["status"], unread) == ([], 413, 3)
+
+
+def test_accepted_messages_and_a_disconnect_reach_the_app_unchanged() -> None:
+    whole = [body_part(b"abc", more=True), body_part(b"def", more=False)]
+    after = [*whole, {"type": "http.disconnect"}]
+    assert run_body_limit(after, []) == (after, [], 0)
+
+    cut_off = [body_part(b"abc", more=True), {"type": "http.disconnect"}]
+    assert run_body_limit(cut_off, []) == (cut_off, [], 0)
 
 
 def test_unknown_path_and_wrong_method_use_the_error_envelope(client: TestClient) -> None:
@@ -433,7 +526,7 @@ def test_request_id_reaches_code_running_in_worker_threads(index: CorpusIndex) -
 
 def test_openapi_documents_the_error_body(client: TestClient) -> None:
     paths = client.get("/openapi.json").json()["paths"]
-    for status in ("422", "502", "503"):
+    for status in ("413", "422", "502", "503"):
         schema = paths["/ask"]["post"]["responses"][status]["content"]["application/json"]["schema"]
         assert schema == {"$ref": "#/components/schemas/ErrorResponse"}
 

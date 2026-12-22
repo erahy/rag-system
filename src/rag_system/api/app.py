@@ -5,7 +5,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 
 from rag_system.api.errors import ChatModelNotConfiguredError, install_error_handlers
-from rag_system.api.middleware import RequestContextMiddleware
+from rag_system.api.middleware import BodyLimitMiddleware, RequestContextMiddleware
 from rag_system.api.schemas import (
     AskRequest,
     AskResponse,
@@ -16,7 +16,7 @@ from rag_system.api.schemas import (
     SearchRequest,
     SearchResponse,
 )
-from rag_system.config import GenerationSettings
+from rag_system.config import ApiSettings, GenerationSettings
 from rag_system.corpus_index import CorpusIndex
 from rag_system.documents import resolve_filter
 from rag_system.generation import ChatModel, ContextPassage, build_passages, generate_answer
@@ -27,6 +27,7 @@ def create_app(
     *,
     chat_model: ChatModel | None = None,
     generation: GenerationSettings | None = None,
+    api: ApiSettings | None = None,
 ) -> FastAPI:
     """Build the app over an index that already exists; the caller owns and closes the clients.
 
@@ -36,6 +37,9 @@ def create_app(
     """
     settings = generation or GenerationSettings()
     app = FastAPI(title="rag-system", description="Search and cited answers over one corpus.")
+    limits = api or ApiSettings()
+    # The last one added runs first, so a refused body still gets a request id and a log line.
+    app.add_middleware(BodyLimitMiddleware, max_bytes=limits.max_body_bytes)
     app.add_middleware(RequestContextMiddleware)
     install_error_handlers(app)
 
@@ -49,7 +53,7 @@ def create_app(
             chat_model=chat_model.model_name if chat_model is not None else None,
         )
 
-    @app.post("/search", responses=_error_responses(422, 502, 503))
+    @app.post("/search", responses=_error_responses(413, 422, 502, 503))
     def search(body: SearchRequest, request: Request) -> SearchResponse:
         where = resolve_filter(body.filters, index.documents, source_root=index.root)
         hits = index.retriever.retrieve(body.query, body.top_k, where)
@@ -59,7 +63,7 @@ def create_app(
             retriever=index.retriever.name, hits=[_passage(passage) for passage in passages]
         )
 
-    @app.post("/ask", responses=_error_responses(422, 502, 503))
+    @app.post("/ask", responses=_error_responses(413, 422, 502, 503))
     def ask(body: AskRequest, request: Request) -> AskResponse:
         if chat_model is None:
             raise ChatModelNotConfiguredError

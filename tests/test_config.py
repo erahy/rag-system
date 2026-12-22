@@ -234,6 +234,19 @@ class TestStorageSettings:
             backend=StorageBackend.MEMORY, database_url=None, collection="default", pool_size=5
         )
 
+    def test_body_limit_default_and_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        assert Settings(_env_file=None).api.max_body_bytes == 65536
+        monkeypatch.setenv("RAG_API__MAX_BODY_BYTES", "2048")
+        assert Settings(_env_file=None).api.max_body_bytes == 2048
+
+    @pytest.mark.parametrize("size", ["0", "1023", "10485761"])
+    def test_body_limit_out_of_range_is_rejected(
+        self, monkeypatch: pytest.MonkeyPatch, size: str
+    ) -> None:
+        monkeypatch.setenv("RAG_API__MAX_BODY_BYTES", size)
+        with pytest.raises(ValidationError, match="max_body_bytes"):
+            Settings(_env_file=None)
+
     def test_reads_the_pool_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("RAG_STORAGE__POOL_SIZE", "12")
         assert Settings(_env_file=None).storage.pool_size == 12

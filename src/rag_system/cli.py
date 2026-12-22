@@ -995,7 +995,7 @@ def _serve(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
             flush=True,
         )
         configure_json_logging(err)
-        app = create_app(index, chat_model=chat_model, generation=generation)
+        app = create_app(index, chat_model=chat_model, generation=generation, api=settings.api)
         # The app logs every request itself; uvicorn's own messages use the JSON handler too.
         uvicorn.run(app, host=args.host, port=args.port, log_config=None, access_log=False)
     except EmbeddingError as exc:

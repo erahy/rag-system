@@ -1,4 +1,4 @@
-"""Request ids, the per-request log line, and the last-resort 500 response."""
+"""Request ids, the per-request log line, the last-resort 500 response, and the body limit."""
 
 import logging
 import re
@@ -74,3 +74,55 @@ class RequestContextMiddleware:
             }
             logger.info("request", extra={"fields": fields})
             request_id_var.reset(token)
+
+
+class BodyLimitMiddleware:
+    """Answers 413 to a request body larger than ``max_bytes``, before any endpoint sees it.
+
+    A too large ``Content-Length`` is refused without reading the body. The bytes that arrive are
+    counted as well, because a chunked request declares no length. The body is held here until it
+    is complete, which costs at most ``max_bytes`` plus the last chunk per request.
+    """
+
+    def __init__(self, app: ASGIApp, *, max_bytes: int) -> None:
+        self._app = app
+        self._max_bytes = max_bytes
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self._app(scope, receive, send)
+            return
+
+        declared = Headers(scope=scope).get("content-length", "")
+        if declared.isdecimal() and int(declared) > self._max_bytes:
+            await self._refuse(scope, receive, send)
+            return
+
+        held: list[Message] = []
+        size = 0
+        while True:
+            message = await receive()
+            held.append(message)
+            size += len(message.get("body", b""))
+            if size > self._max_bytes:
+                await self._refuse(scope, receive, send)
+                return
+            if not message.get("more_body", False):  # Also ends on a disconnect.
+                break
+        replay = iter(held)
+
+        async def receive_held() -> Message:
+            message = next(replay, None)
+            return message if message is not None else await receive()
+
+        await self._app(scope, receive_held, send)
+
+    async def _refuse(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # The rest of the body is not read, so the connection cannot be used again.
+        response = error_response(
+            413,
+            "request_too_large",
+            f"The request body is larger than {self._max_bytes} bytes.",
+            headers={"Connection": "close"},
+        )
+        await response(scope, receive, send)

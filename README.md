@@ -196,6 +196,7 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_STORAGE__DATABASE_URL` | unset | PostgreSQL connection string; required for `pgvector`, kept secret (it holds a password) |
 | `RAG_STORAGE__COLLECTION` | `default` | Collection name (`[a-z][a-z0-9_]*`, at most 40 characters): one per corpus, embedding model and chunking |
 | `RAG_STORAGE__POOL_SIZE` | `5` | Most database connections one process opens (1-100); concurrent `serve` requests beyond it wait up to 30 s, then get 503 |
+| `RAG_API__MAX_BODY_BYTES` | `65536` | Largest request body `serve` accepts (1024 to 10485760); a larger one gets 413 |
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,
@@ -284,7 +285,9 @@ print(answer.invalid_markers, answer.uncited)  # [7] False: only 5 passages were
 pgvector backend it reuses the stored vectors, see
 [Persistent index with pgvector](#persistent-index-with-pgvector)) and takes the same chunking,
 retriever and reranker options as `ask`. It has no authentication and listens on 127.0.0.1 unless
-`--host` says otherwise. Without `RAG_GENERATION__MODEL` it is search-only: `/ask` answers 503.
+`--host` says otherwise. A request body over `RAG_API__MAX_BODY_BYTES` (64 KiB) is refused before it
+is read in full; there is no rate limit, so put a reverse proxy in front of anything public.
+Without `RAG_GENERATION__MODEL` it is search-only: `/ask` answers 503.
 Interactive API documentation is at `/docs`.
 
 | Endpoint | Body | Returns |
@@ -313,6 +316,7 @@ Every error has the same shape:
 
 | Status | `type` |
 | --- | --- |
+| 413 | `request_too_large`: the body is over `RAG_API__MAX_BODY_BYTES` |
 | 422 | `invalid_request` (`fields` names the invalid fields) |
 | 502 | `chat_model_error`, `embedding_error`, `reranker_error`: the provider answered, but not usably |
 | 503 | `chat_model_not_configured`, `chat_model_unavailable`, `embedding_unavailable`, `reranker_unavailable`, `vector_store_unavailable` |
