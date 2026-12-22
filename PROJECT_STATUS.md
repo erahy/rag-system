@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-21 (session 20)
+Last updated: 2026-12-22 (session 21)
 
 ## Objective
 
@@ -80,7 +80,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 2 | Document ingestion | Done (txt, md, html, pdf) |
 | 3 | Parsing and chunking | Done (fixed, recursive, markdown) |
 | 4 | Embedding provider abstraction | Done (hashing + OpenAI-compatible HTTP; HTTP not run against a live service) |
-| 5 | Vector storage | Done (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012; selectable with `RAG_STORAGE__*` for `ask`, `evaluate-answers` and `serve`, filled once by `index`, ADR 0013); no ANN index, `evaluate` stays in memory |
+| 5 | Vector storage | Done (exact in-memory store; `PgVectorStore` with exact search, tested against pgvector 0.8.1 locally and in CI, ADR 0012; selectable with `RAG_STORAGE__*` for `ask`, `evaluate-answers` and `serve`, filled once by `index`, ADR 0013; pooled connections, ADR 0013 decision 7); no ANN index, `evaluate` stays in memory |
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; HTTP client for rerank servers, ADR 0014, tested with scripted servers only; no reranking model has run) |
@@ -236,12 +236,22 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   what it would delete and exits 2, `--drop NAME --yes` deletes. 13 new test cases (6 without a
   database, 7 against pgvector in CI); the SQL was also run by hand on a throwaway local PostgreSQL 16
   without pgvector. ADR 0013, decision 3 updated.
+- 2026-12-22 (session 21): connection pool for the pgvector store. `PgVectorStore` runs its setup on a
+  connection of its own (so connect errors stay immediate and specific), then takes every connection
+  from a `psycopg_pool.ConnectionPool`: one at first, up to `RAG_STORAGE__POOL_SIZE` (default 5, 1-100)
+  while calls overlap, each checked when handed out. A call that waits more than 30 s for a free one
+  raises `StorageUnavailableError` (503 in `serve`); a closed store does too. `psycopg-pool>=3.2` added
+  to the `pgvector` and `dev` extras. 10 new test cases: 6 without a database (settings, argument
+  checks), 4 against pgvector in CI (three connections held at once, a full pool, 8 threads of searches
+  matching one thread, 16 concurrent `/search` requests to a real `serve` on a pool of 3). Also run by
+  hand on a throwaway local PostgreSQL 16 without pgvector (setup skipped): three backends at once, a
+  fourth caller refused after 0.5 s, the store working again after a database restart. ADR 0013,
+  decision 7.
 
 ## Remaining tasks
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
-- An HNSW index measured against exact search; a connection pool for `serve`; pgvector for
-  `evaluate`.
+- An HNSW index measured against exact search; pgvector for `evaluate`.
 - Judged groundedness and relevance of answers (needs a judge model).
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
@@ -327,6 +337,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-22 (session 21): `pytest` 796 passed and 38 skipped (pgvector, Docker Desktop not running; CI
+runs them, the 4 new pool tests included); ruff, ruff format, mypy (65 source files) clean. No live
+model run.
 
 2026-12-21 (session 20): `pytest` 790 passed and 34 skipped (pgvector, Docker Desktop not running; CI
 runs them, the 7 new `collections` database tests included); ruff, ruff format, mypy (65 source files)
@@ -476,12 +490,14 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over from session 14: Docker Desktop was not running on 2026-12-19, 2026-12-20 or 2026-12-21,
-and an image that nobody has built is not worth committing. The `collections` command, the previous
-fallback, is done. Without Docker, take this instead: a small connection pool for `serve` (psycopg_pool,
-in the `pgvector` extra), so concurrent `/search` requests stop queuing on one connection; size from
-`RAG_STORAGE__POOL_SIZE`, closed on shutdown, `StorageUnavailableError` on a pool timeout; covered by
-a CI pgvector test that runs requests from several threads.)
+(Carried over from session 14: Docker Desktop was not running on 2026-12-19 through 2026-12-22, and an
+image that nobody has built is not worth committing. The connection pool, the previous fallback, is
+done. Without Docker, take this instead: a request body limit for `serve`. Reject a body larger than
+`RAG_API__MAX_BODY_BYTES` (a new `ApiSettings` group; default 64 KiB) with 413 and the usual JSON error shape before it is read
+in full, in the ASGI middleware, for both a `Content-Length` that is too large and a chunked body that
+grows past it; covered by in-process tests and one real `serve` process; README security notes and
+ADR 0009 updated. The API's "no body-size limit" limitation goes away; authentication and rate limits
+stay out of scope.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on
