@@ -279,6 +279,11 @@ class StorageBackend(StrEnum):
     PGVECTOR = "pgvector"
 
 
+DEFAULT_POOL_SIZE: Final = 5
+"""Most database connections one pgvector store opens; it starts with one and grows when calls
+overlap."""
+
+
 class StorageSettings(BaseModel):
     """Where dense retrieval keeps its vectors (``RAG_STORAGE__*``).
 
@@ -300,6 +305,13 @@ class StorageSettings(BaseModel):
         default="default",
         description="Collection (one table) that holds the corpus vectors; one per corpus, "
         "embedding model and chunking.",
+    )
+    pool_size: int = Field(
+        default=DEFAULT_POOL_SIZE,
+        ge=1,
+        le=100,
+        description="Most database connections one process opens for the pgvector store; "
+        "concurrent API requests beyond it wait for a free connection.",
     )
 
     _blank_database_url_is_unset = field_validator("database_url")(_blank_secret_to_none)

@@ -22,7 +22,7 @@ def build_store(
     """An empty in-memory store, or the configured pgvector collection, bound to ``embedder``.
 
     ``chunking``, when given, is recorded by a new pgvector collection and checked against an
-    existing one. The caller closes a pgvector store (it holds a database connection).
+    existing one. The caller closes a pgvector store (it holds a pool of database connections).
 
     Raises:
         StorageError: the pgvector backend is selected but psycopg is not installed.
@@ -47,4 +47,5 @@ def build_store(
         dimensions=embedder.dimensions,
         collection=settings.collection,
         chunking=chunking_signature(chunking) if chunking is not None else None,
+        pool_size=settings.pool_size,
     )

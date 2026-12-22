@@ -20,11 +20,13 @@ dependencies = [
 [project.optional-dependencies]
 pgvector = [
     "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
 ]
 dev = [
     "httpx2>=2.0",
     "mypy>=1.13",
     "psycopg[binary]>=3.2",
+    "psycopg-pool>=3.2",
     "pytest>=8.3",
     "ruff>=0.8",
 ]

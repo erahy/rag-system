@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-12-17
 - Builds on: ADR 0009 (`serve` builds the index at startup), ADR 0012 (pgvector store)
+- Amended: 2026-12-22 (decision 7: a connection pool)
 
 ## Context
 
@@ -81,13 +82,41 @@ and names `RAG_STORAGE__DATABASE_URL`; `serve` answers 503 `vector_store_unavail
 connection details. The password never appears in messages: psycopg's errors name the host and
 user only.
 
+### 7. A small connection pool per store (2026-12-22)
+
+`serve` runs its endpoints in FastAPI's thread pool (ADR 0009), and until now every thread used the
+store's one connection, which psycopg serializes: concurrent `/search` requests queued on it, and a
+connection lost to a database restart stayed lost until `serve` was restarted. `PgVectorStore` now
+takes its connections from a `psycopg_pool.ConnectionPool` (the `psycopg-pool` package, in the
+`pgvector` extra): it starts with one, grows to `RAG_STORAGE__POOL_SIZE` (default 5) while calls
+overlap, and checks a connection when handing it out, so a restarted database is reconnected on the
+next request.
+
+- Setup (extension, registry, model and chunking checks) runs on a connection of its own before the
+  pool opens. A wrong address or password then fails at once with the server's reason; a pool would
+  retry in the background and report only a timeout.
+- A request that finds every connection busy waits up to 30 seconds, then fails with
+  `StorageUnavailableError`, which `serve` answers with 503 `vector_store_unavailable`, the same as
+  an unreachable database. A queue without a limit would turn overload into requests that never end.
+- `index` and `ask` use the same store, so they open one pooled connection as well (plus the setup
+  one, closed at once). Nothing in them runs concurrently, so the pool never grows there.
+  `collections` keeps its single direct connection.
+- The size is per process. Several `serve` processes against one database need `POOL_SIZE` times
+  their number below PostgreSQL's `max_connections` (100 by default).
+
+Considered and rejected: one connection per request (a TCP and authentication round trip on every
+search), and a configurable wait time (nothing asks for one yet; `pool_timeout` is a constructor
+argument for callers and tests).
+
 ## Consequences
 
 - `ask` and `serve` with dense or hybrid retrieval start without embedding the corpus; a test
   restarts a real `serve` process and checks that no stored row was rewritten (PostgreSQL `xmin`).
 - `VectorStore` gained `chunk_ids()` and `delete(ids)`; both stores implement them.
-- `serve` shares one database connection between worker threads (psycopg serializes them); a pool
-  is still needed before concurrent load.
+- `serve` answers concurrent searches on up to `RAG_STORAGE__POOL_SIZE` connections (decision 7).
+  Checked in CI with 16 concurrent `/search` requests on a pool of 3 and, by hand on a local
+  PostgreSQL 16 without pgvector, three connections held at once, a fourth caller refused after the
+  wait, and reconnection after a database restart.
 - Running `index` while `serve` is up can make the server return chunks of files it did not load;
   restart `serve` after re-indexing.
 - Chunk ids hash the absolute source path (known limitation), so a moved corpus is indexed again.

@@ -11,6 +11,7 @@ import shutil
 import socket
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import psycopg
@@ -254,3 +255,35 @@ def test_served_process_keeps_its_index_across_a_restart(
     assert len(results[0]) == 5
     assert results[0] == results[1]
     assert row_versions(collection) == versions
+
+
+@database
+def test_served_process_answers_concurrent_searches_from_its_pool(
+    corpus: Path, collection: str, tmp_path: Path
+) -> None:
+    assert DSN is not None
+    assert run("index", str(corpus), *CHUNKING)[0] == EXIT_OK
+    env = environment_without_rag_settings(
+        RAG_STORAGE__BACKEND="pgvector",
+        RAG_STORAGE__DATABASE_URL=DSN,
+        RAG_STORAGE__COLLECTION=collection,
+        RAG_STORAGE__POOL_SIZE="3",
+    )
+    queries = [
+        {"query": text, "top_k": 3}
+        for text in ("worker lease expired", "retry backoff", "dead letter queue", QUESTION)
+    ]
+    log_path = tmp_path / "serve.log"
+    with serving(
+        str(corpus), "--retriever", "dense", *CHUNKING, cwd=tmp_path, log_path=log_path, env=env
+    ) as client:
+        expected = [client.post("/search", json=query).json()["hits"] for query in queries]
+        with ThreadPoolExecutor(8) as pool:
+            responses = list(
+                pool.map(lambda query: client.post("/search", json=query), queries * 4)
+            )
+
+    assert [response.status_code for response in responses] == [200] * 16, log_path.read_text(
+        encoding="utf-8"
+    )
+    assert [response.json()["hits"] for response in responses] == expected * 4

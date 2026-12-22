@@ -64,4 +64,5 @@ the test fixtures clear) and are skipped without it. Each test uses its own coll
 - The store exists and is tested, but the CLI, the API and `run_experiment` still build the
   in-memory store; selecting pgvector there (settings, a `--store` option, an ingest-once index that
   survives restarts) is the next step.
-- One connection per store, no pool; the API will need one before it uses this store.
+- One connection per store, no pool; the API will need one before it uses this store. (Done
+  2026-12-22: ADR 0013, decision 7.)

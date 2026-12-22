@@ -5,8 +5,10 @@ on 127.0.0.1:5442; CI runs one as a service). Every test works in its own collec
 """
 
 import os
+import threading
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -61,6 +63,8 @@ def open_store(
     model_name: str = "test-model",
     collection: str | None = None,
     chunking: str | None = None,
+    pool_size: int = 5,
+    pool_timeout: float = 30.0,
 ) -> PgVectorStore:
     assert DSN is not None
     store = PgVectorStore(
@@ -69,6 +73,8 @@ def open_store(
         dimensions=dimensions,
         collection=collection or collection_name(),
         chunking=chunking,
+        pool_size=pool_size,
+        pool_timeout=pool_timeout,
     )
     stores.append(store)
     return store
@@ -300,3 +306,46 @@ def test_driftwood_rankings_match_the_exact_store_up_to_near_ties(
             compared += 1
     # Measured 2026-12-17 (pgvector 0.8.1): 6 of 640 positions hold another member of a near-tie.
     assert swapped <= compared * 0.02
+
+
+def test_overlapping_calls_get_connections_of_their_own(stores: list[PgVectorStore]) -> None:
+    """Three threads hold a pooled connection at the same time: with one shared connection, as
+    before the pool, the barrier would time out."""
+    store = open_store(stores, pool_size=3)
+    barrier = threading.Barrier(3, timeout=10)
+
+    def backend_while_all_hold_one(_: int) -> int:
+        with store._connection() as conn:
+            row = conn.execute("SELECT pg_backend_pid()").fetchone()
+            barrier.wait()
+        assert row is not None
+        return int(row[0])
+
+    with ThreadPoolExecutor(3) as pool:
+        backends = set(pool.map(backend_while_all_hold_one, range(3)))
+    assert len(backends) == 3
+    assert store.pool_size == 3
+
+
+def test_a_call_that_finds_every_connection_busy_is_unavailable(
+    stores: list[PgVectorStore],
+) -> None:
+    store = open_store(stores, pool_size=1, pool_timeout=0.5)
+    with (
+        store._connection(),
+        pytest.raises(StorageUnavailableError, match="couldn't get a connection"),
+    ):
+        store.search([1, 0, 0], k=1)
+    assert store.search([1, 0, 0], k=1) == []
+
+
+def test_searches_from_many_threads_match_one_thread(stores: list[PgVectorStore]) -> None:
+    chunks = chunks_of("north", "east", "south", "west", "up")
+    store = open_store(stores, pool_size=4)
+    store.add(chunks, [[0, 1, 0], [1, 0, 0], [0, -1, 0], [-1, 0, 0], [0, 0, 1]])
+    queries = [[1.0, 0.2 * i, 0.1] for i in range(-5, 6)]
+    expected = [store.search(query, k=3) for query in queries]
+
+    with ThreadPoolExecutor(8) as pool:
+        for _ in range(3):
+            assert list(pool.map(lambda query: store.search(query, k=3), queries)) == expected

@@ -231,8 +231,17 @@ class TestStorageSettings:
     def test_defaults_to_the_memory_backend(self) -> None:
         settings = Settings(_env_file=None).storage
         assert settings == StorageSettings(
-            backend=StorageBackend.MEMORY, database_url=None, collection="default"
+            backend=StorageBackend.MEMORY, database_url=None, collection="default", pool_size=5
         )
+
+    def test_reads_the_pool_size(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("RAG_STORAGE__POOL_SIZE", "12")
+        assert Settings(_env_file=None).storage.pool_size == 12
+
+    @pytest.mark.parametrize("size", [0, -1, 101])
+    def test_pool_size_out_of_range_is_rejected(self, size: int) -> None:
+        with pytest.raises(ValidationError, match="pool_size"):
+            StorageSettings.model_validate({"pool_size": size})
 
     def test_reads_the_environment(self, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("RAG_STORAGE__BACKEND", "pgvector")

@@ -132,8 +132,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 
 ## Planned (not implemented yet)
 
-An approximate HNSW index for the pgvector store (measured against exact search), a connection pool
-for `serve`, pgvector for `evaluate`, a recorded run of a reranking model (measured against the
+An approximate HNSW index for the pgvector store (measured against exact search), pgvector for
+`evaluate`, a recorded run of a reranking model (measured against the
 lexical baseline), judged groundedness and relevance of answers, streaming and token-aware context
 budgets for generation, ingestion over HTTP and Docker packaging.
 
@@ -195,6 +195,7 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_STORAGE__BACKEND` | `memory` | `memory` (embed the corpus in every process) or `pgvector` (read the collection `index` filled) |
 | `RAG_STORAGE__DATABASE_URL` | unset | PostgreSQL connection string; required for `pgvector`, kept secret (it holds a password) |
 | `RAG_STORAGE__COLLECTION` | `default` | Collection name (`[a-z][a-z0-9_]*`, at most 40 characters): one per corpus, embedding model and chunking |
+| `RAG_STORAGE__POOL_SIZE` | `5` | Most database connections one process opens (1-100); concurrent `serve` requests beyond it wait up to 30 s, then get 503 |
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,

@@ -9,6 +9,11 @@ There is no approximate index: every query scans the collection, so results matc
 :class:`InMemoryVectorStore` up to pgvector's single precision, and the tie order is the one
 :func:`ranking_key` defines (text compared byte-wise with ``COLLATE "C"``, which for UTF-8 is
 code-point order, as in Python).
+
+A store draws its connections from a small pool (``pool_size``, default
+:data:`DEFAULT_POOL_SIZE`), so concurrent searches from the API's worker threads run side by side
+instead of queuing on one connection. Each connection is checked when it is taken from the pool, so
+a store outlives a database restart.
 """
 
 import json
@@ -21,8 +26,9 @@ from typing import Any, Final, Self, cast
 
 import psycopg
 from psycopg import sql
+from psycopg_pool import ConnectionPool
 
-from rag_system.config import check_collection_name
+from rag_system.config import DEFAULT_POOL_SIZE, check_collection_name
 from rag_system.embeddings.base import Vector
 from rag_system.models import Chunk, Metadata
 from rag_system.storage.base import (
@@ -36,6 +42,7 @@ from rag_system.storage.base import (
 )
 
 __all__ = [
+    "DEFAULT_POOL_SIZE",
     "MAX_DIMENSIONS",
     "CollectionInfo",
     "PgVectorStore",
@@ -47,6 +54,8 @@ __all__ = [
 MAX_DIMENSIONS: Final = 16000
 """pgvector's limit for the ``vector`` type."""
 CONNECT_TIMEOUT_SECONDS: Final = 10
+POOL_TIMEOUT_SECONDS: Final = 30.0
+"""How long a call waits for a free connection before it fails as unavailable."""
 _SETUP_LOCK: Final = "SELECT pg_advisory_xact_lock(hashtext('rag_system_setup'))"
 
 
@@ -66,7 +75,8 @@ class CollectionInfo:
 class PgVectorStore:
     """A :class:`~rag_system.storage.base.VectorStore` in PostgreSQL with the pgvector extension.
 
-    Holds one connection; close it with :meth:`close` or use the store as a context manager.
+    Holds a pool of up to ``pool_size`` connections; close it with :meth:`close` or use the store as
+    a context manager. Safe to share between threads.
     """
 
     def __init__(
@@ -77,14 +87,22 @@ class PgVectorStore:
         dimensions: int,
         collection: str = "default",
         chunking: str | None = None,
+        pool_size: int = DEFAULT_POOL_SIZE,
+        pool_timeout: float = POOL_TIMEOUT_SECONDS,
     ) -> None:
         """Connect, create the extension and tables if needed, and check the collection's model.
 
         ``chunking`` describes how the stored chunks were cut (any string; the factory passes the
         chunking settings as JSON). A collection without one records it; ``None`` skips the check.
 
+        Setup runs on a connection of its own, so a wrong address or password fails at once with
+        the server's reason; the pool opens after it. A call that finds all ``pool_size``
+        connections busy waits up to ``pool_timeout`` seconds, then raises
+        :class:`StorageUnavailableError`.
+
         Raises:
-            ValueError: empty model name, dimensions out of range, or an invalid collection name.
+            ValueError: empty model name, dimensions out of range, an invalid collection name, or a
+                pool size below 1 or timeout not above 0.
             StorageUnavailableError: the database cannot be reached.
             EmbeddingMismatchError: the collection exists for another model or dimension.
             ChunkingMismatchError: the collection was built with another ``chunking``.
@@ -94,23 +112,32 @@ class PgVectorStore:
         if not 1 <= dimensions <= MAX_DIMENSIONS:
             raise ValueError(f"dimensions must be between 1 and {MAX_DIMENSIONS}, got {dimensions}")
         check_collection_name(collection)
+        if pool_size < 1:
+            raise ValueError(f"pool_size must be at least 1, got {pool_size}")
+        if not pool_timeout > 0:
+            raise ValueError(f"pool_timeout must be positive, got {pool_timeout}")
         self._model_name = model_name
         self._dimensions = dimensions
         self._collection = collection
         self._chunking = chunking
         self._table = sql.Identifier(f"rag_chunks_{collection}")
+        with _connect(conninfo) as conn, _reachable():
+            self._set_up(conn)
+        self._pool = ConnectionPool(
+            conninfo,
+            kwargs={"autocommit": True, "connect_timeout": CONNECT_TIMEOUT_SECONDS},
+            min_size=1,
+            max_size=pool_size,
+            timeout=pool_timeout,
+            check=ConnectionPool.check_connection,
+            name=f"rag_chunks_{collection}",
+            open=False,
+        )
         try:
-            self._conn = psycopg.connect(
-                conninfo, autocommit=True, connect_timeout=CONNECT_TIMEOUT_SECONDS
-            )
+            self._pool.open(wait=True, timeout=CONNECT_TIMEOUT_SECONDS)
         except psycopg.OperationalError as error:
+            self._pool.close()
             raise StorageUnavailableError(f"cannot connect to PostgreSQL: {error}") from error
-        try:
-            with _reachable():
-                self._set_up()
-        except BaseException:
-            self._conn.close()
-            raise
 
     @property
     def model_name(self) -> str:
@@ -129,16 +156,21 @@ class PgVectorStore:
         """The chunking the collection was built with, if it recorded one."""
         return self._chunking
 
+    @property
+    def pool_size(self) -> int:
+        """Most connections the store opens at once."""
+        return self._pool.max_size
+
     def __len__(self) -> int:
-        with _reachable():
+        with self._connection() as conn:
             statement = sql.SQL("SELECT count(*) FROM {}").format(self._table)
-            row = self._conn.execute(statement).fetchone()
+            row = conn.execute(statement).fetchone()
         return int(row[0]) if row else 0
 
     def chunk_ids(self) -> set[str]:
         """Ids of every stored chunk."""
-        with _reachable():
-            rows = self._conn.execute(sql.SQL("SELECT id FROM {}").format(self._table)).fetchall()
+        with self._connection() as conn:
+            rows = conn.execute(sql.SQL("SELECT id FROM {}").format(self._table)).fetchall()
         return {str(row[0]) for row in rows}
 
     def delete(self, ids: Collection[str]) -> int:
@@ -146,8 +178,8 @@ class PgVectorStore:
         if not ids:
             return 0
         statement = sql.SQL("DELETE FROM {} WHERE id = ANY(%s)").format(self._table)
-        with _reachable():
-            cursor = self._conn.execute(statement, (list(ids),))
+        with self._connection() as conn:
+            cursor = conn.execute(statement, (list(ids),))
         return cursor.rowcount
 
     def add(self, chunks: Sequence[Chunk], vectors: Sequence[Vector]) -> None:
@@ -180,7 +212,7 @@ class PgVectorStore:
             "start_offset = EXCLUDED.start_offset, end_offset = EXCLUDED.end_offset, "
             "metadata = EXCLUDED.metadata, embedding = EXCLUDED.embedding"
         ).format(self._table)
-        with _reachable(), self._conn.transaction(), self._conn.cursor() as cursor:
+        with self._connection() as conn, conn.transaction(), conn.cursor() as cursor:
             cursor.executemany(statement, rows)
 
     def search(self, query: Vector, k: int, where: MetadataFilter | None = None) -> list[SearchHit]:
@@ -218,8 +250,8 @@ class PgVectorStore:
             '{} ORDER BY score DESC, text COLLATE "C", start_offset, id LIMIT %s'
         ).format(self._table, filter_clause)
         parameters.append(k)
-        with _reachable():
-            rows = self._conn.execute(statement, parameters).fetchall()
+        with self._connection() as conn:
+            rows = conn.execute(statement, parameters).fetchall()
         return [
             SearchHit(
                 Chunk(
@@ -238,12 +270,13 @@ class PgVectorStore:
 
     def drop(self) -> None:
         """Delete the collection's table and its registration. The store is unusable afterwards."""
-        with self._conn.transaction():
-            self._conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(self._table))
-            self._conn.execute("DELETE FROM rag_collections WHERE name = %s", (self._collection,))
+        with self._connection() as conn, conn.transaction():
+            conn.execute(sql.SQL("DROP TABLE IF EXISTS {}").format(self._table))
+            conn.execute("DELETE FROM rag_collections WHERE name = %s", (self._collection,))
 
     def close(self) -> None:
-        self._conn.close()
+        """Close every pooled connection; later calls raise :class:`StorageUnavailableError`."""
+        self._pool.close()
 
     def __enter__(self) -> Self:
         return self
@@ -256,23 +289,29 @@ class PgVectorStore:
     ) -> None:
         self.close()
 
-    def _set_up(self) -> None:
-        with self._conn.transaction():
+    @contextmanager
+    def _connection(self) -> Iterator[psycopg.Connection[tuple[Any, ...]]]:
+        """A pooled connection; a full, closed or lost pool is :class:`StorageUnavailableError`."""
+        with _reachable(), self._pool.connection() as conn:
+            yield conn
+
+    def _set_up(self, conn: psycopg.Connection[tuple[Any, ...]]) -> None:
+        with conn.transaction():
             # Serializes concurrent first-time setup of the same database.
-            self._conn.execute(_SETUP_LOCK)
-            self._conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
-            self._conn.execute(
+            conn.execute(_SETUP_LOCK)
+            conn.execute("CREATE EXTENSION IF NOT EXISTS vector")
+            conn.execute(
                 "CREATE TABLE IF NOT EXISTS rag_collections ("
                 "name text PRIMARY KEY, model_name text NOT NULL, dimensions integer NOT NULL)"
             )
             # Added after the first release of this table; NULL means "not recorded".
-            self._conn.execute("ALTER TABLE rag_collections ADD COLUMN IF NOT EXISTS chunking text")
-            self._conn.execute(
+            conn.execute("ALTER TABLE rag_collections ADD COLUMN IF NOT EXISTS chunking text")
+            conn.execute(
                 "INSERT INTO rag_collections (name, model_name, dimensions, chunking) "
                 "VALUES (%s, %s, %s, %s) ON CONFLICT (name) DO NOTHING",
                 (self._collection, self._model_name, self._dimensions, self._chunking),
             )
-            row = self._conn.execute(
+            row = conn.execute(
                 "SELECT model_name, dimensions, chunking FROM rag_collections WHERE name = %s",
                 (self._collection,),
             ).fetchone()
@@ -286,7 +325,7 @@ class PgVectorStore:
             if self._chunking is None:
                 self._chunking = row[2]
             elif row[2] is None:
-                self._conn.execute(
+                conn.execute(
                     "UPDATE rag_collections SET chunking = %s WHERE name = %s",
                     (self._chunking, self._collection),
                 )
@@ -295,7 +334,7 @@ class PgVectorStore:
                     f"collection {self._collection!r} was built with chunking {row[2]}, "
                     f"not {self._chunking}"
                 )
-            self._conn.execute(
+            conn.execute(
                 sql.SQL(
                     "CREATE TABLE IF NOT EXISTS {} ("
                     "id text PRIMARY KEY, document_id text NOT NULL, "

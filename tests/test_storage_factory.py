@@ -67,3 +67,22 @@ def test_memory_store_lists_and_deletes_chunks_by_id() -> None:
     assert store.chunk_ids() == {second.id}
     assert [hit.chunk for hit in store.search([1, 0.5], k=5)] == [second]
     assert store.delete([]) == 0
+
+
+@pytest.mark.parametrize(
+    ("pool_size", "pool_timeout", "message"),
+    [(0, 30.0, "pool_size"), (5, 0.0, "pool_timeout")],
+)
+def test_pool_arguments_are_checked_before_connecting(
+    pool_size: int, pool_timeout: float, message: str
+) -> None:
+    from rag_system.storage.pgvector import PgVectorStore
+
+    with pytest.raises(ValueError, match=message):
+        PgVectorStore(
+            f"postgresql://rag@127.0.0.1:{closed_port()}/rag",
+            model_name="m",
+            dimensions=3,
+            pool_size=pool_size,
+            pool_timeout=pool_timeout,
+        )
