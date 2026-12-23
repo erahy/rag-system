@@ -193,6 +193,16 @@ class EmbeddingSettings(BaseModel):
         default=None, description="Model name sent to the provider; required for HTTP providers."
     )
     dimensions: int = Field(default=256, gt=0, description="Length of every embedding vector.")
+    query_prefix: str = Field(
+        default="",
+        description="Text put in front of every query, for models trained with one "
+        "(nomic-embed-text: 'search_query: '). Spaces count.",
+    )
+    document_prefix: str = Field(
+        default="",
+        description="Text put in front of every document chunk (nomic-embed-text: "
+        "'search_document: '). Spaces count.",
+    )
     base_url: str = Field(
         default="https://api.openai.com/v1",
         description="Base URL of an OpenAI-compatible API; requests go to {base_url}/embeddings.",

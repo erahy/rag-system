@@ -35,11 +35,11 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
     used by OpenAI and by local servers such as Ollama, vLLM and LM Studio. Batches
     requests, keeps input order, validates the response (count, indices, dimensions,
     finite numbers) and retries 429, 5xx and network errors with capped exponential
-    backoff. Its tests use a mocked transport; it has not been run against a live
-    service in this repository.
+    backoff. Puts a configured prefix in front of queries and of documents, for models trained
+    with them (nomic-embed-text, e5). Its tests use a mocked transport; it has not been run
+    against a live service in this repository.
 
-  `embed_chunks(embedder, chunks)` returns `(chunk_id, vector)` pairs. Embedding is not
-  wired into the CLI yet.
+  `embed_chunks(embedder, chunks)` returns `(chunk_id, vector)` pairs.
 - **Vector storage** (`rag_system.storage`): a `VectorStore` protocol (upsert by chunk id,
   `search(query_vector, k, where)` with exact-match metadata filters and a `document_id`
   filter) and `InMemoryVectorStore`, exact brute-force cosine search. A store is bound to one
@@ -170,6 +170,8 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_EMBEDDINGS__PROVIDER` | `hashing` | `hashing` or `openai_compatible` |
 | `RAG_EMBEDDINGS__MODEL` | unset | Model name; required for `openai_compatible` |
 | `RAG_EMBEDDINGS__DIMENSIONS` | `256` | Vector length; must match the model's output |
+| `RAG_EMBEDDINGS__QUERY_PREFIX` | empty | Text put in front of every query (`openai_compatible` only) |
+| `RAG_EMBEDDINGS__DOCUMENT_PREFIX` | empty | Text put in front of every document chunk (`openai_compatible` only) |
 | `RAG_EMBEDDINGS__BASE_URL` | `https://api.openai.com/v1` | API base URL (`/embeddings` is appended) |
 | `RAG_EMBEDDINGS__API_KEY` | unset | Bearer token; leave unset for local servers |
 | `RAG_EMBEDDINGS__BATCH_SIZE` | `64` | Texts per request (1 to 2048) |
@@ -200,7 +202,10 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 
 For example, a local Ollama server with `nomic-embed-text` would use
 `RAG_EMBEDDINGS__PROVIDER=openai_compatible`, `RAG_EMBEDDINGS__MODEL=nomic-embed-text`,
-`RAG_EMBEDDINGS__DIMENSIONS=768` and `RAG_EMBEDDINGS__BASE_URL=http://localhost:11434/v1`.
+`RAG_EMBEDDINGS__DIMENSIONS=768` and `RAG_EMBEDDINGS__BASE_URL=http://localhost:11434/v1`. That
+model also expects `RAG_EMBEDDINGS__QUERY_PREFIX="search_query: "` and
+`RAG_EMBEDDINGS__DOCUMENT_PREFIX="search_document: "`. Quote them in a `.env` file: the space at the
+end is part of the prefix, and unquoted values lose it.
 
 ## Commands
 
@@ -351,7 +356,7 @@ $env:RAG_STORAGE__COLLECTION = "driftwood_v2_md300"
 - `index` embeds only the chunks the collection does not hold (by chunk id) and removes stored
   chunks that are no longer in the corpus, so a re-run after a change embeds only what changed.
   Work is stored in batches of 256 chunks; an interrupted run keeps them.
-- A collection records its embedding model, dimension and chunking. Opening it with other
+- A collection records its embedding model (with its prefixes, if any), dimension and chunking. Opening it with other
   settings (in `index`, `ask` or `serve`) exits with code 2 instead of mixing chunks; use another
   `RAG_STORAGE__COLLECTION` for other settings.
 - `ask`, `evaluate-answers` and `serve` still read and chunk the corpus files (for citations and

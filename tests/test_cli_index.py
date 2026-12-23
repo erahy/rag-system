@@ -19,7 +19,11 @@ import pytest
 from psycopg import sql
 
 from rag_system.cli import EXIT_NO_STORE, EXIT_OK, EXIT_USAGE, main
+from rag_system.config import EmbeddingProvider, EmbeddingSettings, Settings
+from rag_system.embeddings import build_embedder
 from rag_system.generation import ScriptedChatModel
+from rag_system.storage import EmbeddingMismatchError, build_store
+from rag_system.storage.pgvector import PgVectorStore
 from tests.test_cli_serve import environment_without_rag_settings, serving
 
 DSN = os.environ.get("PGVECTOR_TEST_DSN")
@@ -225,6 +229,22 @@ def test_other_settings_than_the_collection_was_built_with_are_refused(
         assert message in err
         assert "RAG_STORAGE__COLLECTION" in err
     assert row_versions(collection) == versions
+
+
+@database
+def test_a_collection_is_bound_to_the_embedding_prefixes(collection: str) -> None:
+    settings = Settings(_env_file=None).storage
+    plain = EmbeddingSettings(provider=EmbeddingProvider.OPENAI_COMPATIBLE, model="m", dimensions=3)
+    prefixed = plain.model_copy(update={"document_prefix": "passage: "})
+    first = build_store(settings, build_embedder(prefixed))
+    assert isinstance(first, PgVectorStore)
+    first.close()
+
+    with pytest.raises(EmbeddingMismatchError, match="document='passage: '"):
+        build_store(settings, build_embedder(plain))
+    reopened = build_store(settings, build_embedder(prefixed))
+    assert isinstance(reopened, PgVectorStore)
+    reopened.close()
 
 
 @database

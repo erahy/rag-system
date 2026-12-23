@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-22 (session 22)
+Last updated: 2026-12-23 (session 23)
 
 ## Objective
 
@@ -263,7 +263,18 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
 
+- 2026-12-23 (session 23): query and document prefixes for the OpenAI-compatible embedder
+  (`RAG_EMBEDDINGS__QUERY_PREFIX`, `RAG_EMBEDDINGS__DOCUMENT_PREFIX`, default empty), which
+  nomic-embed-text and e5 expect. They are part of `model_name` when set, so stores, pgvector
+  collections and experiment and answer records tell them apart without a schema change; without prefixes
+  every name stays as it was. 10 new test cases, one of them against pgvector (CI only). README,
+  `.env.example` (quote the values, the final space counts), ADR 0002 addendum.
+
 ## Known bugs and limitations
+
+- Embedding prefixes are not guessed from the model name: leaving them out for a model that needs them
+  gives worse rankings and no error. Changing only the query prefix also means indexing again. No model
+  has run with them.
 
 - Document and chunk ids hash the absolute source path, so ids (not rankings, see ADR 0011) differ
   between machines and folders.
@@ -307,8 +318,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - The OpenAI-compatible embedder is tested only with `httpx.MockTransport`; it has not been
   run against OpenAI, Ollama, vLLM or LM Studio (no API key or local server in this
   environment).
-- Embeddings are not wired into the CLI; no per-input token-limit handling, no
-  model-specific query/document prefixes, `close()` is not part of the `Embedder` protocol.
+- No per-input token-limit handling for embeddings; `close()` is not part of the `Embedder` protocol.
 - PDF loading is only tested against a generated Helvetica fixture.
 - Docker ran on 2026-12-17 after the user started Docker Desktop (it had not answered on 2026-12-07
   and 2026-12-08). Other container stacks run on this PC: never restart Docker or touch them
@@ -344,6 +354,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-23 (session 23): `pytest` 815 passed and 39 skipped (pgvector, Docker Desktop not running; CI
+runs them), run as four parallel parts; ruff, ruff format, mypy (65 source files) clean. No live model
+run.
 
 2026-12-22 (session 22): `pytest` 806 passed and 38 skipped (pgvector, Docker Desktop not running; CI
 runs them); ruff, ruff format, mypy (65 source files) clean. No live model run.
@@ -500,13 +514,14 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over from session 14: Docker Desktop was not running on 2026-12-19 through 2026-12-22, and an
-image that nobody has built is not worth committing. The request body limit, the previous fallback, is
-done. Without Docker, take this instead: query and document prefixes for the OpenAI-compatible
-embedder, `RAG_EMBEDDINGS__QUERY_PREFIX` and `RAG_EMBEDDINGS__DOCUMENT_PREFIX` (default empty). Models
-such as nomic-embed-text and e5 expect them, so the first semantic run would be measured unfairly
-without them. The prefixes must be part of what a pgvector collection is bound to, so that vectors made
-with other prefixes are refused; cover both with mocked HTTP and an ADR addendum.)
+(Carried over: Docker Desktop was not running on 2026-12-23 either. The query and document prefixes, the
+previous fallback, are done. Without Docker,
+take this instead: groundedness and relevance judged by a model, a required capability that is
+still missing. Behind the `ChatModel` protocol: one request per answer that returns, as validated JSON,
+whether each sentence is supported by its cited passages and whether the answer addresses the question;
+opt-in on `evaluate-answers` (`--judge`), its own model setting (default: the generation model), scores
+next to the citation scores and never mixed with them, and an unusable verdict counted as unjudged, not
+as a zero. Test with `ScriptedChatModel`, label it as never run on a real model; ADR 0010 addendum.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

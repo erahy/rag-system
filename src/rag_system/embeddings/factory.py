@@ -15,6 +15,8 @@ def build_embedder(settings: EmbeddingSettings) -> Embedder:
             return OpenAICompatibleEmbedder(
                 model=settings.model,
                 dimensions=settings.dimensions,
+                query_prefix=settings.query_prefix,
+                document_prefix=settings.document_prefix,
                 base_url=settings.base_url,
                 api_key=settings.api_key,
                 batch_size=settings.batch_size,

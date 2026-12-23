@@ -37,13 +37,20 @@ class _EmbeddingResponse(BaseModel):
 
 
 class OpenAICompatibleEmbedder:
-    """Batched, retrying embeddings client. Use as a context manager or call ``close()``."""
+    """Batched, retrying embeddings client. Use as a context manager or call ``close()``.
+
+    Some models are trained with a prefix that tells queries from documents (nomic-embed-text,
+    e5). ``query_prefix`` and ``document_prefix`` are put in front of the text that is sent; the
+    chunks themselves do not change.
+    """
 
     def __init__(
         self,
         *,
         model: str,
         dimensions: int,
+        query_prefix: str = "",
+        document_prefix: str = "",
         base_url: str = "https://api.openai.com/v1",
         api_key: SecretStr | None = None,
         batch_size: int = 64,
@@ -63,6 +70,8 @@ class OpenAICompatibleEmbedder:
             raise ValueError(f"max_retries must be >= 0, got {max_retries}")
         self._model = model
         self._dimensions = dimensions
+        self._query_prefix = query_prefix
+        self._document_prefix = document_prefix
         self._batch_size = batch_size
         headers = {"Accept": "application/json"}
         if api_key is not None:
@@ -82,21 +91,32 @@ class OpenAICompatibleEmbedder:
 
     @property
     def model_name(self) -> str:
-        return self._model
+        """The model, and its prefixes when it has any.
+
+        Vectors are only comparable when the prefixes match too, and everything that keeps vectors
+        or scores (stores, collections, experiment records) identifies them by this name.
+        """
+        if not (self._query_prefix or self._document_prefix):
+            return self._model
+        return f"{self._model}[query={self._query_prefix!r},document={self._document_prefix!r}]"
 
     @property
     def dimensions(self) -> int:
         return self._dimensions
 
     def embed_documents(self, texts: Sequence[str]) -> list[Vector]:
-        validate_texts(texts)
-        vectors: list[Vector] = []
-        for start in range(0, len(texts), self._batch_size):
-            vectors.extend(self._embed_batch(list(texts[start : start + self._batch_size])))
-        return vectors
+        return self._embed(texts, prefix=self._document_prefix)
 
     def embed_query(self, text: str) -> Vector:
-        return self.embed_documents([text])[0]
+        return self._embed([text], prefix=self._query_prefix)[0]
+
+    def _embed(self, texts: Sequence[str], *, prefix: str) -> list[Vector]:
+        validate_texts(texts)
+        inputs = [prefix + text for text in texts]
+        vectors: list[Vector] = []
+        for start in range(0, len(inputs), self._batch_size):
+            vectors.extend(self._embed_batch(inputs[start : start + self._batch_size]))
+        return vectors
 
     def close(self) -> None:
         self._client.close()

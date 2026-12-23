@@ -6,10 +6,18 @@ import sys
 import pytest
 from pydantic import SecretStr
 
-from rag_system.config import ChunkingSettings, StorageBackend, StorageSettings
-from rag_system.embeddings import HashingEmbedder
+from rag_system.config import (
+    ChunkingSettings,
+    EmbeddingProvider,
+    EmbeddingSettings,
+    StorageBackend,
+    StorageSettings,
+)
+from rag_system.embeddings import HashingEmbedder, build_embedder
 from rag_system.models import Chunk, Document
+from rag_system.retrieval import DenseRetriever
 from rag_system.storage import (
+    EmbeddingMismatchError,
     InMemoryVectorStore,
     StorageError,
     StorageUnavailableError,
@@ -86,3 +94,12 @@ def test_pool_arguments_are_checked_before_connecting(
             pool_size=pool_size,
             pool_timeout=pool_timeout,
         )
+
+
+def test_vectors_made_with_other_prefixes_are_refused() -> None:
+    plain = EmbeddingSettings(provider=EmbeddingProvider.OPENAI_COMPATIBLE, model="m", dimensions=3)
+    prefixed = plain.model_copy(update={"document_prefix": "passage: "})
+    store = build_store(StorageSettings(), build_embedder(plain))
+
+    with pytest.raises(EmbeddingMismatchError, match="document='passage: '"):
+        DenseRetriever(build_embedder(prefixed), store)

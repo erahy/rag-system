@@ -305,3 +305,44 @@ def test_timeout_is_applied_to_requests() -> None:
 def test_invalid_constructor_arguments(kwargs: dict[str, object], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         make_embedder(Recorder(), **kwargs)
+
+
+def test_prefixes_are_sent_in_front_of_queries_and_documents() -> None:
+    recorder = Recorder()
+    with make_embedder(recorder, query_prefix="query: ", document_prefix="passage: ") as embedder:
+        embedder.embed_documents(["one", "two"])
+        embedder.embed_query("three")
+
+    documents, query = (json.loads(request.content) for request in recorder.requests)
+    assert documents == {"model": "text-embedding-test", "input": ["passage: one", "passage: two"]}
+    assert query == {"model": "text-embedding-test", "input": ["query: three"]}
+
+
+def test_blank_text_is_refused_even_with_a_prefix() -> None:
+    recorder = Recorder()
+    embedder = make_embedder(recorder, query_prefix="query: ", document_prefix="passage: ")
+    with pytest.raises(EmbeddingInputError, match="empty or whitespace-only"):
+        embedder.embed_query("  ")
+    with pytest.raises(EmbeddingInputError, match="position 1"):
+        embedder.embed_documents(["one", ""])
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize(
+    ("query_prefix", "document_prefix", "name"),
+    [
+        ("", "", "text-embedding-test"),
+        (
+            "query: ",
+            "passage: ",
+            "text-embedding-test[query='query: ',document='passage: ']",
+        ),
+        ("query: ", "", "text-embedding-test[query='query: ',document='']"),
+        ("", "a\nb", "text-embedding-test[query='',document='a\\nb']"),
+    ],
+)
+def test_model_name_tells_embedders_with_other_prefixes_apart(
+    query_prefix: str, document_prefix: str, name: str
+) -> None:
+    embedder = make_embedder(Recorder(), query_prefix=query_prefix, document_prefix=document_prefix)
+    assert embedder.model_name == name

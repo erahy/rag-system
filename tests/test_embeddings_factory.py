@@ -40,3 +40,18 @@ def test_hashing_embedder_ignores_http_options() -> None:
     embedder = build_embedder(settings)
     assert isinstance(embedder, HashingEmbedder)
     assert embedder.dimensions == 32
+
+
+def test_prefixes_reach_the_openai_compatible_embedder() -> None:
+    settings = EmbeddingSettings(
+        provider=EmbeddingProvider.OPENAI_COMPATIBLE,
+        model="nomic-embed-text",
+        query_prefix="search_query: ",
+        document_prefix="search_document: ",
+    )
+    embedder = build_embedder(settings)
+    assert isinstance(embedder, OpenAICompatibleEmbedder)
+    assert embedder.model_name == (
+        "nomic-embed-text[query='search_query: ',document='search_document: ']"
+    )
+    embedder.close()

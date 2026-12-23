@@ -85,6 +85,26 @@ default is the hashing embedder so that the project runs with no external servic
 - Vectors are plain `list[float]`; no NumPy dependency. This is adequate for the batch
   sizes involved and can be revisited when retrieval needs vector math in Python.
 - Not handled yet: token-length limits per input (texts that are too long fail with the
-  provider's 400 error), request-size limits other than the batch count, model-specific
-  query/document prefixes, and the OpenAI `dimensions` request parameter for shortened
+  provider's 400 error), request-size limits other than the batch count, and the OpenAI `dimensions` request parameter for shortened
   embeddings.
+
+## Addendum (2026-12-23): query and document prefixes
+
+Models such as nomic-embed-text and e5 are trained with a short text in front of each input that says
+whether it is a query or a document. Without it their ranking gets worse, with no error to show for
+it, so the first run of a semantic embedder would have been measured unfairly.
+
+- `RAG_EMBEDDINGS__QUERY_PREFIX` and `RAG_EMBEDDINGS__DOCUMENT_PREFIX` (default empty) are put in
+  front of the text sent to the provider. Chunk text, ids, offsets and citations do not change.
+- The prefixes are explicit settings, not guessed from the model name: servers name the same model
+  differently, and a wrong guess would be silent.
+- They are part of `model_name` when set, for example
+  `nomic-embed-text[query='search_query: ',document='search_document: ']`. Stores, pgvector
+  collections, experiment records and answer reports already compare or record that name, so vectors
+  made with other prefixes are refused everywhere without a schema change. Existing collections and
+  records keep their names.
+- The query prefix is in the name although it does not change stored vectors. A collection indexed
+  with both prefixes and queried without the query prefix is the likeliest mistake, and it should be
+  refused. The cost: changing only the query prefix means indexing again.
+- The hashing embedder ignores them, as it ignores the other HTTP settings.
+- Checked with mocked HTTP only; no model has run with them yet.

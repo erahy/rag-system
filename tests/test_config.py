@@ -83,6 +83,7 @@ def test_embedding_defaults() -> None:
     assert embeddings.dimensions == 256
     assert embeddings.model is None
     assert embeddings.api_key is None
+    assert (embeddings.query_prefix, embeddings.document_prefix) == ("", "")
     assert embeddings.base_url == "https://api.openai.com/v1"
     assert (embeddings.batch_size, embeddings.timeout, embeddings.max_retries) == (64, 30.0, 3)
 
@@ -120,6 +121,18 @@ def test_blank_api_key_and_model_are_unset(value: str) -> None:
     embeddings = EmbeddingSettings.model_validate({"api_key": value, "model": value})
     assert embeddings.api_key is None
     assert embeddings.model is None
+
+
+def test_quoted_prefixes_in_an_env_file_keep_their_trailing_space(tmp_path: Path) -> None:
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        'RAG_EMBEDDINGS__QUERY_PREFIX="search_query: "\n'
+        'RAG_EMBEDDINGS__DOCUMENT_PREFIX="search_document: "\n',
+        encoding="utf-8",
+    )
+    embeddings = Settings(_env_file=env_file).embeddings
+    assert embeddings.query_prefix == "search_query: "
+    assert embeddings.document_prefix == "search_document: "
 
 
 def test_openai_compatible_provider_requires_model() -> None:
