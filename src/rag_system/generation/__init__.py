@@ -14,7 +14,7 @@ from rag_system.generation.errors import (
     GenerationError,
     ScriptExhaustedError,
 )
-from rag_system.generation.factory import build_chat_model
+from rag_system.generation.factory import build_chat_model, build_judge_model
 from rag_system.generation.openai_compatible import OpenAICompatibleChatModel
 from rag_system.generation.pipeline import Answer, generate_answer
 from rag_system.generation.prompt import (
@@ -43,6 +43,7 @@ __all__ = [
     "ScriptedChatModel",
     "assemble_context",
     "build_chat_model",
+    "build_judge_model",
     "build_messages",
     "build_passages",
     "find_markers",

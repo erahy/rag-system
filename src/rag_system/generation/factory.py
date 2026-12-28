@@ -3,6 +3,16 @@ from rag_system.generation.base import ChatModel
 from rag_system.generation.openai_compatible import OpenAICompatibleChatModel
 
 
+def build_judge_model(settings: GenerationSettings) -> ChatModel:
+    """Create the model that grades answers: ``judge_model``, or the chat model, at temperature 0.
+
+    Raises:
+        ValueError: neither ``settings.judge_model`` nor ``settings.model`` is set.
+    """
+    model = settings.judge_model or settings.model
+    return build_chat_model(settings.model_copy(update={"model": model, "temperature": 0.0}))
+
+
 def build_chat_model(settings: GenerationSettings) -> ChatModel:
     """Create the configured chat model. HTTP models hold a connection pool: close them.
 

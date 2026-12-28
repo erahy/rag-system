@@ -234,3 +234,35 @@ def test_a_resume_file_that_is_missing_or_not_a_report_is_a_usage_error(
     assert code == EXIT_USAGE
     assert f"--resume {path}" in err
     assert "RAG_GENERATION__MODEL" not in err, "checked before the model settings"
+
+
+GRADED = '{"sentences": [{"number": 1, "supported": true}], "addresses_question": true}'
+
+
+def test_judge_option_adds_the_judge_scores(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    use_model(monkeypatch, RepeatingChatModel("See [1]."))
+    judge = RepeatingChatModel(GRADED, first="not json")
+    monkeypatch.setattr("rag_system.cli.build_judge_model", lambda settings: judge)
+    output = tmp_path / "report.json"
+
+    code, out, _ = run(str(CORPUS), str(DATASET), "--judge", "--output", str(output))
+
+    assert code == EXIT_FAILURES, "one answer could not be judged"
+    assert "UNJUDGED broker-needed: ChatResponseError: the judge's reply is not JSON" in out
+    report = AnswerReport.model_validate_json(output.read_text(encoding="utf-8"))
+    assert (report.overall.judged, report.overall.unjudged) == (30, 1)
+    assert report.overall.groundedness == 1.0
+
+
+def test_a_lost_judge_is_named_and_the_scores_are_kept(monkeypatch: pytest.MonkeyPatch) -> None:
+    use_model(monkeypatch, RepeatingChatModel("See [1]."))
+    judge = RepeatingChatModel(ChatProviderError("connection refused"))
+    monkeypatch.setattr("rag_system.cli.build_judge_model", lambda settings: judge)
+
+    code, out, err = run(str(CORPUS), str(DATASET), "--judge")
+
+    assert code == EXIT_FAILURES
+    assert "PARTIAL: stopped after 3 of 31 queries" in out
+    assert "the judge model's requests keep failing: connection refused" in err

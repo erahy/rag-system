@@ -55,4 +55,5 @@ committed until a real model has produced one.
   across versions of a benchmark.
 - A run that stops on provider errors loses the answers it already had.
 
-Both points were changed by ADR 0015 on 2026-12-19.
+The last two points were changed by ADR 0015 on 2026-12-19. ADR 0018 (2026-12-28) adds the optional judge
+model this record left out; the scores described here are unchanged by it.

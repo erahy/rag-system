@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-23 (session 23)
+Last updated: 2026-12-28 (session 24)
 
 ## Objective
 
@@ -84,12 +84,12 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 6 | Baseline retrieval | Done (dense retriever over any VectorStore) |
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; HTTP client for rerank servers, ADR 0014, tested with scripted servers only; no reranking model has run) |
-| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, not yet run on a real model; no judged groundedness or relevance) |
+| 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, and optional judged groundedness and relevance (`--judge`, ADR 0018), neither yet run on a real model) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0017, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -259,7 +259,8 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 
 - A recorded run of a reranking model against the lexical baseline (needs a rerank server).
 - An HNSW index measured against exact search; pgvector for `evaluate`.
-- Judged groundedness and relevance of answers (needs a judge model).
+- A real judge model for groundedness and relevance (`--judge` has only seen scripted verdicts), with a
+  sample of its verdicts checked by hand.
 - A live generation run (prompt wording and citation-following by a real model are unverified).
 - Ingestion over HTTP (with the persistent store), Docker.
 
@@ -270,8 +271,19 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   every name stays as it was. 10 new test cases, one of them against pgvector (CI only). README,
   `.env.example` (quote the values, the final space counts), ADR 0002 addendum.
 
+- 2026-12-28 (session 24): judged groundedness and relevance (`evaluation/judging.py`,
+  `evaluate-answers --judge`): the code numbers the answer's sentences, one request returns a JSON verdict
+  per sentence and whether the answer addresses the question. Scores stand beside the citation scores; an
+  unusable verdict is `unjudged`, never zero; three failed judge requests in a row end the run and
+  `--resume` asks the unjudged tail again. `RAG_GENERATION__JUDGE_MODEL` (default: the chat model),
+  temperature 0. Reports written before still load. 33 new test cases, ADR 0018. Never run on a real model.
+
 ## Known bugs and limitations
 
+- Judge scores have only been produced from scripted verdicts. They depend on the judge, are not
+  comparable across judges, and the default (the chat model grading itself) is likely lenient. The sentence
+  splitter is a rule: an abbreviation before a capital letter splits a sentence early. The judge runs on
+  the same server as the chat model.
 - Embedding prefixes are not guessed from the model name: leaving them out for a model that needs them
   gives worse rankings and no error. Changing only the query prefix also means indexing again. No model
   has run with them.
@@ -354,6 +366,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-28 (session 24): `pytest` 848 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as four parallel parts; ruff, ruff format, mypy (66 source files) clean. No live model run.
 
 2026-12-23 (session 23): `pytest` 815 passed and 39 skipped (pgvector, Docker Desktop not running; CI
 runs them), run as four parallel parts; ruff, ruff format, mypy (65 source files) clean. No live model
@@ -514,14 +529,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-23 either. The query and document prefixes, the
-previous fallback, are done. Without Docker,
-take this instead: groundedness and relevance judged by a model, a required capability that is
-still missing. Behind the `ChatModel` protocol: one request per answer that returns, as validated JSON,
-whether each sentence is supported by its cited passages and whether the answer addresses the question;
-opt-in on `evaluate-answers` (`--judge`), its own model setting (default: the generation model), scores
-next to the citation scores and never mixed with them, and an unusable verdict counted as unjudged, not
-as a zero. Test with `ScriptedChatModel`, label it as never run on a real model; ADR 0010 addendum.)
+(Carried over: Docker Desktop was not running on 2026-12-28 either. Judged groundedness and relevance, the
+previous fallback, is done. Without Docker, take this instead: a reproducible demonstration that needs no
+model server (Week 5 asks for one). `python -m rag_system demo`: ingest Driftwood v2, show one query under
+dense, BM25, hybrid and reranked retrieval with the rank of its evidence, then a scripted, clearly labelled
+answer with resolved citations and its scores. Fixed output, checked by a test and shown in the README.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

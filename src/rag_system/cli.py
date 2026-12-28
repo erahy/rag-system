@@ -8,7 +8,8 @@
   from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
   numbered citations.
 - ``python -m rag_system evaluate-answers <corpus> <dataset>``: ask the chat model every query of
-  a judged dataset and score the citations against the judged evidence. A run that loses its server
+  a judged dataset and score the citations against the judged evidence; ``--judge`` also has a
+  model grade groundedness and relevance. A run that loses its server
   part-way, or is stopped with Ctrl+C, still prints and writes what it scored, marked as partial;
   ``--resume`` continues such a partial report instead of starting again.
 - ``python -m rag_system serve <corpus>``: index a corpus once and serve ``/health``, ``/search``
@@ -66,6 +67,7 @@ from rag_system.evaluation import (
     EvalQuery,
     ExperimentError,
     ExperimentRecord,
+    JudgeUnavailableError,
     ResumeMismatchError,
     append_record,
     evaluate_answers,
@@ -84,6 +86,7 @@ from rag_system.generation import (
     ChatProviderError,
     GenerationError,
     build_chat_model,
+    build_judge_model,
     generate_answer,
 )
 from rag_system.ingestion import ingest_path
@@ -184,10 +187,10 @@ def _parser() -> argparse.ArgumentParser:
         help="Ask the chat model every query of a JSONL dataset and score its citations.",
         description=(
             "Answers every DATASET query from CORPUS like ask does, then compares the cited "
-            "passages with the query's judged evidence. No judge model is involved: the scores "
-            "say whether an answer cites the right passages, not whether its wording is right. "
-            "Exits with code 1 if any query failed and 2 if no chat model is configured or its "
-            "server cannot be reached."
+            "passages with the query's judged evidence. Those scores say whether an answer cites "
+            "the right passages, not whether its wording is right; --judge adds a model's opinion "
+            "on that. Exits with code 1 if any query failed or was left unjudged and 2 if no chat "
+            "model is configured or its server cannot be reached."
         ),
     )
     answers.add_argument("corpus", type=Path, help="Directory of documents to answer from.")
@@ -197,6 +200,13 @@ def _parser() -> argparse.ArgumentParser:
     _add_generation_options(answers)
     answers.add_argument(
         "--output", type=Path, help="Write the full report, answers included, to this JSON file."
+    )
+    answers.add_argument(
+        "--judge",
+        action="store_true",
+        help="Also ask RAG_GENERATION__JUDGE_MODEL (default: the chat model itself) whether each "
+        "sentence is supported by the passages and the answer addresses the question. One more "
+        "request per answer.",
     )
     answers.add_argument(
         "--resume",
@@ -545,6 +555,9 @@ def _report_answering_error(
     error: GenerationError | EmbeddingError | RerankingError, err: TextIO
 ) -> int:
     """Print a one-line message and return the exit code."""
+    if isinstance(error, JudgeUnavailableError):
+        print(f"error: the judge model's requests keep failing: {error}", file=err)
+        return EXIT_FAILURES
     if isinstance(error, ChatProviderError) and error.status_code is None:
         print(
             f"error: could not reach the chat model server ({error}). Start an "
@@ -615,6 +628,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     if isinstance(ready, int):
         return ready
     stopped_by: AnswerRunError | AnswerRunInterrupted | None = None
+    judge = build_judge_model(ready.generation) if args.judge else None
     try:
         report = evaluate_answers(
             dataset,
@@ -622,6 +636,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
             ready.chat_model,
             ready.index.documents,
             ready.generation,
+            judge=judge,
             source_root=args.corpus,
             run=_describe_answer_run(args, ready, dataset),
             resume_from=resume_from,
@@ -637,7 +652,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     except (GenerationError, EmbeddingError, RerankingError, StorageError) as exc:
         return _report_run_error(exc, args.corpus, err)
     finally:
-        _close(ready.chat_model, ready.embedder, ready.store, ready.index.retriever)
+        _close(ready.chat_model, judge, ready.embedder, ready.store, ready.index.retriever)
 
     _print_answer_report(report, out)
     if output is not None:
@@ -650,7 +665,7 @@ def _evaluate_answers(args: argparse.Namespace, out: TextIO, err: TextIO) -> int
     if stopped_by is not None:
         _report_run_error(stopped_by, args.corpus, err)
         return EXIT_FAILURES
-    return EXIT_FAILURES if report.overall.failed else EXIT_OK
+    return EXIT_FAILURES if report.overall.failed or report.overall.unjudged else EXIT_OK
 
 
 def _load_partial_report(path: Path, err: TextIO) -> AnswerReport | None:
@@ -699,6 +714,8 @@ def _print_answer_report(report: AnswerReport, out: TextIO) -> None:
     for query in report.queries:
         if query.outcome == "failed":
             print(f"  FAILED {query.query_id}: {query.error}", file=out)
+        elif query.judgement is not None and query.judgement.error is not None:
+            print(f"  UNJUDGED {query.query_id}: {query.judgement.error}", file=out)
 
 
 def _load_index(

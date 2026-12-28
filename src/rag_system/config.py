@@ -243,6 +243,11 @@ class GenerationSettings(BaseModel):
     model: str | None = Field(
         default=None, description="Chat model name sent to the provider (e.g. llama3.1:8b)."
     )
+    judge_model: str | None = Field(
+        default=None,
+        description="Model that grades answers in evaluate-answers --judge, on the same server; "
+        "the chat model itself when unset.",
+    )
     base_url: str = Field(
         default="http://localhost:11434/v1",
         description="Base URL of an OpenAI-compatible API; requests go to "
@@ -266,7 +271,7 @@ class GenerationSettings(BaseModel):
     top_k: int = Field(default=5, gt=0, le=50, description="Chunks retrieved per question.")
 
     _http_url = field_validator("base_url")(_check_http_url)
-    _blank_model_is_unset = field_validator("model")(_blank_to_none)
+    _blank_model_is_unset = field_validator("model", "judge_model")(_blank_to_none)
     _blank_api_key_is_unset = field_validator("api_key")(_blank_secret_to_none)
 
 

@@ -121,7 +121,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
   (BM25 by default, same retriever and reranker options); `python -m rag_system evaluate-answers
-  <corpus> <dataset>` scores a chat model's answers on a dataset; `python -m rag_system serve <corpus>`
+  <corpus> <dataset>` scores a chat model's answers on a dataset (`--judge` adds groundedness and
+  relevance graded by a model); `python -m rag_system serve <corpus>`
   serves the same pipeline over HTTP.
 - **HTTP API** (`rag_system.api`): a FastAPI app with `GET /health`, `POST /search` and
   `POST /ask` over an index built once at startup, with one error format and no internal details
@@ -134,7 +135,7 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
 
 An approximate HNSW index for the pgvector store (measured against exact search), pgvector for
 `evaluate`, a recorded run of a reranking model (measured against the
-lexical baseline), judged groundedness and relevance of answers, streaming and token-aware context
+lexical baseline), streaming and token-aware context
 budgets for generation, ingestion over HTTP and Docker packaging.
 
 ## Setup
@@ -179,6 +180,7 @@ $env:PGVECTOR_TEST_DSN = "postgresql://rag:rag@127.0.0.1:5442/rag"
 | `RAG_EMBEDDINGS__MAX_RETRIES` | `3` | Retries on 429, 5xx and network errors (0 to 10) |
 | `RAG_GENERATION__PROVIDER` | `openai_compatible` | Chat model provider |
 | `RAG_GENERATION__MODEL` | unset | Chat model name; required by `ask` and by the `/ask` endpoint |
+| `RAG_GENERATION__JUDGE_MODEL` | unset | Model that grades answers in `evaluate-answers --judge`, on the same server; the chat model itself when unset |
 | `RAG_GENERATION__BASE_URL` | `http://localhost:11434/v1` | API base URL (`/chat/completions` is appended); default is local Ollama |
 | `RAG_GENERATION__API_KEY` | unset | Bearer token; leave unset for local servers |
 | `RAG_GENERATION__TIMEOUT` | `60` | Request timeout in seconds |
@@ -428,6 +430,29 @@ scored until then is still printed and written, marked `PARTIAL` (exit code 1, o
 been scored because the chat server or the database could not be reached). Ctrl+C does the same and
 exits with 130; the question in progress is left out.
 
+### Groundedness and relevance
+
+`--judge` sends each answer that is not declined to a second request, with the passages the answer was
+written from. The model named by `RAG_GENERATION__JUDGE_MODEL` (default: the chat model itself) says for
+every sentence whether the passages support it, and whether the answer addresses the question.
+
+| Score | Meaning |
+| --- | --- |
+| `groundedness` | Mean share of an answer's sentences that the judge found supported |
+| `relevance` | Share of the judged answers that address the question |
+| `judged`, `unjudged` | Answers with a usable verdict, and answers whose request or reply failed |
+
+A sentence with citations is checked against the passages it cites, one without against all of them.
+An unusable verdict is listed as `UNJUDGED`, left out of the means and makes the command exit with 1;
+three failed judge requests in a row end the run like a lost chat server. The report keeps the verdict
+and reason for every sentence.
+
+These are one model's opinions: they change with the judge, a model grading its own answers tends to be
+lenient, and compare two reports only when `judge_model` is the same. No real model has judged anything
+in this repository yet; the tests use scripted verdicts. See `docs/adr/0018-judged-answers.md`.
+
+### Stopped runs
+
 A partial report written with `--output` can be finished later instead of started again:
 
 ```bash
@@ -437,7 +462,7 @@ python -m rag_system evaluate-answers benchmarks/driftwood/corpus benchmarks/dri
 
 Its answers are kept and only the rest of the dataset is asked; failed answers at its end, usually
 what stopped it, are asked again. The corpus and dataset content, chunking, retrieval, reranking,
-embedding, model and generation settings must all be the same, or the command refuses (exit code 2)
+embedding, model, judge and generation settings must all be the same, or the command refuses (exit code 2)
 before any question is asked. The finished report says how many queries it took from the earlier run.
 
 The report also records what it was measured on: content fingerprints of the corpus and the dataset
