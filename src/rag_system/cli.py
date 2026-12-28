@@ -1,5 +1,7 @@
 """Command-line entry point.
 
+- ``python -m rag_system demo``: show retrieval, citations and scoring on the committed benchmark
+  with prepared answers, without a model server.
 - ``python -m rag_system ingest <path>``: load and chunk files, print counts and failures.
 - ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment (dense, BM25
   or hybrid, optionally reranked), print its metrics and optionally append the record to a
@@ -55,6 +57,7 @@ from rag_system.corpus_index import (
     build_corpus_index,
     index_corpus,
 )
+from rag_system.demo import DEFAULT_BENCHMARK, run_demo
 from rag_system.embeddings import Embedder, build_embedder
 from rag_system.embeddings.errors import EmbeddingError
 from rag_system.evaluation import (
@@ -120,6 +123,24 @@ EXIT_INTERRUPTED = 130
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rag_system", description="RAG system tools.")
     commands = parser.add_subparsers(dest="command", required=True)
+    demo = commands.add_parser(
+        "demo",
+        help="Show retrieval, citations and scoring on the benchmark, without a model server.",
+        description=(
+            "Compares the retrieval methods on one benchmark question and on the whole benchmark, "
+            "then scores two answers written in advance (no language model). The output is fixed: "
+            "RAG_* settings are ignored."
+        ),
+    )
+    demo.add_argument(
+        "--benchmark",
+        type=Path,
+        default=DEFAULT_BENCHMARK,
+        metavar="DIR",
+        help="Folder with the Driftwood v2 corpus/ and queries.jsonl (default: %(default)s, "
+        "relative to the repository).",
+    )
+
     ingest = commands.add_parser(
         "ingest",
         help="Load and chunk a file or directory, then print counts and failures.",
@@ -366,6 +387,18 @@ def _reranking_settings(args: argparse.Namespace) -> RerankingSettings | None:
     if settings.provider is RerankerProvider.HTTP and settings.http.model is None:
         raise ValueError("--reranker http needs RAG_RERANKING__HTTP__MODEL")
     return settings
+
+
+def _demo(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    try:
+        run_demo(args.benchmark, out)
+    except (DatasetError, EmptyCorpusError, NotADirectoryError) as exc:
+        print(
+            f"error: {exc}. Run the demo from the repository folder or pass --benchmark DIR.",
+            file=err,
+        )
+        return EXIT_USAGE
+    return EXIT_OK
 
 
 def _ingest(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
@@ -1072,6 +1105,8 @@ def main(
 
 
 def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    if args.command == "demo":
+        return _demo(args, out, err)
     if args.command == "ingest":
         return _ingest(args, out, err)
     if args.command == "evaluate":

@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-28 (session 24)
+Last updated: 2026-12-28 (session 25)
 
 ## Objective
 
@@ -66,6 +66,8 @@ src/rag_system/
                    | serve <corpus> [--host --port + chunking / retriever / reranker options]
                    | index <corpus> [chunking options] (pgvector backend only)
                    | collections [--drop NAME --yes] (pgvector backend only)
+                   | demo [--benchmark DIR]
+  demo.py          run_demo: retrieval ranks and means, prepared answers scored (no model server)
 benchmarks/driftwood/  synthetic 7-document corpus, 31 judged queries, recorded results.jsonl
 ```
 
@@ -89,7 +91,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit; no ingestion endpoint, no metrics) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with benchmark tables, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -278,8 +280,17 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   `--resume` asks the unjudged tail again. `RAG_GENERATION__JUDGE_MODEL` (default: the chat model),
   temperature 0. Reports written before still load. 33 new test cases, ADR 0018. Never run on a real model.
 
+- 2026-12-28 (session 25): `python -m rag_system demo` (`demo.py`), the reproducible demonstration
+  without a model server. One benchmark question under dense, BM25, hybrid and reranked BM25 retrieval with
+  the rank of its evidence, beside each method's Recall@5 and MRR over all 64 queries, then two prepared
+  answers (one with right, one with wrong citations) through the real citation parsing and scoring.
+  Fixed settings, `RAG_*` ignored. 5 new test cases: the README block equals the output, and the means
+  equal the recorded rows.
+
 ## Known bugs and limitations
 
+- The demo's question was chosen because the methods differ on it, and its answers are prepared. It reads
+  the benchmark from the repository folder (`--benchmark DIR` elsewhere); a wheel does not contain it.
 - Judge scores have only been produced from scripted verdicts. They depend on the judge, are not
   comparable across judges, and the default (the chat model grading itself) is likely lenient. The sentence
   splitter is a rule: an abbreviation before a capital letter splits a sentence early. The judge runs on
@@ -366,6 +377,10 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-28 (session 25): `pytest` 853 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as three parallel parts; ruff, ruff format, mypy (67 source files) clean; `python -m
+rag_system demo` exits 0. No live model run.
 
 2026-12-28 (session 24): `pytest` 848 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as four parallel parts; ruff, ruff format, mypy (66 source files) clean. No live model run.
@@ -529,11 +544,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-28 either. Judged groundedness and relevance, the
-previous fallback, is done. Without Docker, take this instead: a reproducible demonstration that needs no
-model server (Week 5 asks for one). `python -m rag_system demo`: ingest Driftwood v2, show one query under
-dense, BM25, hybrid and reranked retrieval with the rank of its evidence, then a scripted, clearly labelled
-answer with resolved citations and its scores. Fixed output, checked by a test and shown in the README.)
+(Carried over: Docker Desktop was not running on 2026-12-28 either. The previous fallback, a `demo`
+command without a model server, is done. Without Docker, take this instead: `GET /metrics` for `serve`,
+the open part of step 12. Counters and latency sums per route and status and per pipeline stage
+(retrieval, generation), in the Prometheus text format, without question text or other request data as
+labels; decide between a small own implementation and `prometheus-client` in ADR 0009's addendum.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

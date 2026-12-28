@@ -226,6 +226,57 @@ end is part of the prefix, and unquoted values lose it.
 .venv\Scripts\python -m tests.pdf_builder
 ```
 
+## Demo without a model server
+
+```powershell
+.venv\Scripts\python -m rag_system demo
+```
+
+It takes one question of the Driftwood v2 benchmark, shows where each retrieval method ranks its
+evidence, and scores two answers. Its settings are fixed, so this is the output everywhere (a test
+compares it with this block):
+
+```text
+Demo without a model server: the embedder hashes words, the reranker matches terms, and
+both answers were written in advance. None of them is a trained model.
+
+Corpus: 11 documents, 93 chunks. Benchmark: 64 judged queries.
+Question: How do I fix E3001 after renaming a task?
+
+                             this question           all queries
+retrieval                    evidence rank      Recall@5     MRR
+dense (token hashing)        not in top 10         0.469   0.349
+BM25                                     2         0.750   0.630
+hybrid (both, RRF)                       7         0.609   0.502
+BM25, reranked                           1         0.727   0.660
+
+Passages sent with the question (BM25, reranked):
+  [1] error-codes.md       E3001 is reported when the job names a task that no impor...
+  [2] error-codes.md       ## Task errors (E3xxx)
+  [3] retries.txt          Errors that should not be retried
+  [4] settings-file.html   prefetch: how many jobs a worker claims in one transactio...
+  [5] operations.html      Database maintenance
+
+Prepared answer that cites its evidence
+  The job names a task that no imported module has registered, which happens when a task
+  is renamed while old jobs are still queued [1]. List the former name in the `aliases`
+  argument of the task decorator until the queue has drained [1].
+  [1] is error-codes.md, characters 2412-2689
+  citation precision 1.00, evidence coverage 1.00, invalid markers 0.00
+
+Prepared answer with wrong citations
+  Raise driftwood.PermanentError so that the job is not retried [3]. Then restart the
+  worker [9].
+  [3] is retries.txt, characters 635-902
+  [9] names no passage
+  citation precision 0.00, evidence coverage 0.00, invalid markers 0.50
+```
+
+The question was picked because the methods differ on it; the two columns on the right cover all 64
+queries and are the recorded [benchmark](#benchmark-the-driftwood-set) rows. There, reranking raises
+MRR and lowers Recall@5. The scores under each answer compare its citations with the judged
+evidence: the second answer cites a passage about something else and one that was never sent.
+
 ## Answering questions with citations
 
 No live language model has been run in this repository yet: the chat client is tested only
@@ -601,6 +652,7 @@ src/rag_system/
                    a persistent collection once
   api/             FastAPI app, request/response schemas, error mapping, request middleware
   observability.py JSON log formatter and request id
+  demo.py          the demo command: retrieval, citations and scoring with prepared answers
   cli.py           argparse CLI
 tests/             pytest suite and fixtures
 benchmarks/        committed evaluation corpora, datasets and recorded results
