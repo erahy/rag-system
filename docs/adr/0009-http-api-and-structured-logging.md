@@ -79,3 +79,23 @@ validates it, so one large request could exhaust the process however short the a
 - It runs inside `RequestContextMiddleware`, so a refused request has a request id and a log line. The
   response closes the connection, since the rest of the body is never read.
 - Authentication and rate limits are still out of scope.
+
+## Addendum (2026-12-29): metrics
+
+The log has one line per request, but answering "how slow is retrieval compared with the model" or "how
+many answers cite nothing" from it needs a log pipeline. `GET /metrics` gives those numbers directly, in
+the Prometheus text format.
+
+- Written here instead of adding `prometheus-client`. Two summaries (count and sum) and one counter need a
+  dictionary, a lock and a few lines of text formatting. The library would be the right choice as soon as
+  histograms or several worker processes are needed; `serve` runs one process.
+- Averages only. Percentiles need histogram buckets, and good bucket limits need real latencies: no chat
+  model has run behind `/ask` yet.
+- Label values come from fixed sets. Unknown paths and methods are folded into `unmatched` and `other`,
+  because a label per requested URL would let any client grow the process's memory. For the same reason, and
+  for privacy, no question, filter, document or model name is a label.
+- The route is looked up from the path, not taken from the router, so a body refused with 413 before
+  routing still counts under its endpoint. That works while no route has path parameters.
+- Stages are measured by wrapping the retriever and the chat model in `create_app`. The pipeline does not
+  know about metrics, and `ask` and `evaluate-answers` are unchanged.
+- Counts belong to one app object and start at zero with it, which Prometheus' `rate` expects.

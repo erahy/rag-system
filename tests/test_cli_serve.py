@@ -121,11 +121,15 @@ def test_served_process_answers_over_http_and_logs_json(tmp_path: Path) -> None:
             "/search", json={"query": "worker lease"}, headers={"X-Request-ID": "e2e-1"}
         )
         ask = client.post("/ask", json={"question": "worker lease"})
+        metrics = client.get("/metrics")
 
     assert health.json()["documents"] == 7
     assert search.status_code == 200
     assert search.json()["hits"]
     assert ask.status_code == 503
+    assert (
+        'rag_http_request_duration_seconds_count{method="POST",route="/ask",status="503"} 1'
+    ) in metrics.text.splitlines()
 
     warning, *lines = log_path.read_text(encoding="utf-8").splitlines()
     assert warning.startswith("warning: RAG_GENERATION__MODEL is not set")

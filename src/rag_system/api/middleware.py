@@ -1,4 +1,4 @@
-"""Request ids, the per-request log line, the last-resort 500 response, and the body limit."""
+"""Request ids, one log line and metric per request, the last-resort 500, and the body limit."""
 
 import logging
 import re
@@ -9,6 +9,7 @@ from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from rag_system.api.errors import error_response
+from rag_system.api.metrics import ServiceMetrics
 from rag_system.observability import request_id_var
 
 REQUEST_ID_HEADER = "X-Request-ID"
@@ -26,15 +27,16 @@ def _request_id(scope: Scope) -> str:
 
 
 class RequestContextMiddleware:
-    """Gives every request an id, returns it in a header, and logs one line when it ends.
+    """Gives every request an id, returns it in a header, and logs and counts it when it ends.
 
     Endpoints add fields to that line through ``request.state.log_fields``. An exception no
     handler claimed is logged with its traceback and answered with a generic 500, here rather
     than in Starlette's outermost layer so that the response and the log keep the request id.
     """
 
-    def __init__(self, app: ASGIApp) -> None:
+    def __init__(self, app: ASGIApp, *, metrics: ServiceMetrics) -> None:
         self._app = app
+        self._metrics = metrics
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] != "http":
@@ -65,12 +67,14 @@ class RequestContextMiddleware:
                 response = error_response(500, "internal_error", "Unexpected server error.")
                 await response(scope, receive, send_with_id)
         finally:
+            seconds = time.perf_counter() - started
+            self._metrics.observe_request(scope, status, seconds)
             fields = {
                 **log_fields,
                 "method": scope["method"],
                 "path": scope["path"],
                 "status": status,
-                "duration_ms": round((time.perf_counter() - started) * 1000, 1),
+                "duration_ms": round(seconds * 1000, 1),
             }
             logger.info("request", extra={"fields": fields})
             request_id_var.reset(token)

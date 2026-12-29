@@ -124,8 +124,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   <corpus> <dataset>` scores a chat model's answers on a dataset (`--judge` adds groundedness and
   relevance graded by a model); `python -m rag_system serve <corpus>`
   serves the same pipeline over HTTP.
-- **HTTP API** (`rag_system.api`): a FastAPI app with `GET /health`, `POST /search` and
-  `POST /ask` over an index built once at startup, with one error format and no internal details
+- **HTTP API** (`rag_system.api`): a FastAPI app with `GET /health`, `POST /search`,
+  `POST /ask` and `GET /metrics` over an index built once at startup, with one error format and no internal details
   in error responses. See [Serving over HTTP](#serving-over-http) and
   `docs/adr/0009-http-api-and-structured-logging.md`.
 - **Structured logging** (`rag_system.observability`): JSON lines with a request id that follows
@@ -353,6 +353,7 @@ Interactive API documentation is at `/docs`.
 | `GET /health` | | Document and chunk counts, skipped files, retriever, configured chat model |
 | `POST /search` | `query`, `top_k` (1 to 50, default 5), `filters` | Ranked chunks with source, offsets, PDF pages, text and score |
 | `POST /ask` | `question`, `top_k` (default `RAG_GENERATION__TOP_K`), `filters` | Answer, resolved citations, invalid markers and the passages shown to the model |
+| `GET /metrics` | | Request, stage and answer counts and durations in the Prometheus text format |
 
 ```powershell
 Invoke-RestMethod http://127.0.0.1:8000/search -Method Post -ContentType application/json -Body '{"query": "What does E2017 mean?", "top_k": 3}'
@@ -382,6 +383,18 @@ Every error has the same shape:
 
 Each request is logged to stderr as one JSON line with its `X-Request-ID` (the caller's, or a new
 one), status, duration and counts. Questions and answers are not logged.
+
+`GET /metrics` counts since the process started:
+
+| Metric | Labels | Meaning |
+| --- | --- | --- |
+| `rag_http_request_duration_seconds` | `method`, `route`, `status` | Requests: `_count` and `_sum` of their durations |
+| `rag_stage_duration_seconds` | `stage` (`retrieval`, `generation`), `outcome` (`ok`, `error`) | Pipeline calls, so a slow answer can be traced to the search or to the model. Retrieval includes reranking |
+| `rag_answers_total` | `result` (`cited`, `uncited`, `declined`) | Answers by whether they cite a passage they were given; a growing `uncited` share means unsupported answers |
+
+An average over the last five minutes is `rate(..._sum[5m]) / rate(..._count[5m])`. There are no
+histograms, so no percentiles. Label values never come from a request (an unknown path is
+`unmatched`), and like the other endpoints `/metrics` has no authentication.
 
 ## Persistent index with pgvector
 
@@ -650,7 +663,7 @@ src/rag_system/
                    context assembly, prompt, citation parsing, generate_answer
   corpus_index.py  a corpus folder ingested, chunked and indexed in one step; index_corpus fills
                    a persistent collection once
-  api/             FastAPI app, request/response schemas, error mapping, request middleware
+  api/             FastAPI app, request/response schemas, error mapping, request middleware, metrics
   observability.py JSON log formatter and request id
   demo.py          the demo command: retrieval, citations and scoring with prepared answers
   cli.py           argparse CLI

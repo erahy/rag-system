@@ -3,7 +3,9 @@
 import asyncio
 import json
 import logging
+import re
 from collections.abc import Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -14,6 +16,7 @@ from pydantic import SecretStr
 from starlette.types import Message, Receive, Scope, Send
 
 from rag_system.api import create_app
+from rag_system.api.metrics import ServiceMetrics
 from rag_system.api.middleware import BodyLimitMiddleware
 from rag_system.config import (
     ApiSettings,
@@ -550,3 +553,126 @@ def test_pdf_pages_are_in_search_hits_and_citations(tmp_path: Path) -> None:
     assert paged["hits"][0]["pages"] == {"first": 2, "last": 2}
     assert plain["hits"][0]["pages"] is None
     assert answer["citations"][0]["pages"] == {"first": 2, "last": 2}
+
+
+METRIC_LINE = re.compile(r'[a-z_]+\{[a-z]+="[^"\\]*"(,[a-z]+="[^"\\]*")*\} [0-9]+(\.[0-9]+)?')
+
+
+def metrics_of(client: TestClient) -> dict[str, float]:
+    """The samples of ``GET /metrics`` by series; fails on a line that is not in the format."""
+    response = client.get("/metrics")
+    assert response.status_code == 200
+    assert response.headers["Content-Type"] == "text/plain; version=0.0.4; charset=utf-8"
+    assert response.text.endswith("\n")
+    samples: dict[str, float] = {}
+    for line in response.text.splitlines():
+        if line.startswith(("# HELP ", "# TYPE ")):
+            continue
+        assert METRIC_LINE.fullmatch(line), line
+        series, value = line.rsplit(" ", 1)
+        assert series not in samples
+        samples[series] = float(value)
+    return samples
+
+
+def request_counts(samples: dict[str, float]) -> dict[str, float]:
+    prefix = "rag_http_request_duration_seconds_count"
+    return {
+        series.removeprefix(prefix): value
+        for series, value in samples.items()
+        if series.startswith(prefix)
+    }
+
+
+def test_metrics_count_requests_by_route_and_status(client: TestClient) -> None:
+    assert request_counts(metrics_of(client)) == {}
+    client.get("/health")
+    for _ in range(2):
+        client.post("/search", json={"query": QUESTION})
+    client.post("/search", json={})
+    client.get("/search")
+
+    samples = metrics_of(client)
+    assert request_counts(samples) == {
+        '{method="GET",route="/health",status="200"}': 1,
+        '{method="GET",route="/metrics",status="200"}': 1,
+        '{method="GET",route="/search",status="405"}': 1,
+        '{method="POST",route="/search",status="200"}': 2,
+        '{method="POST",route="/search",status="422"}': 1,
+    }
+    stage = '{stage="retrieval",outcome="ok"}'
+    assert samples[f"rag_stage_duration_seconds_count{stage}"] == 2
+    in_requests = samples[
+        'rag_http_request_duration_seconds_sum{method="POST",route="/search",status="200"}'
+    ]
+    assert 0 < samples[f"rag_stage_duration_seconds_sum{stage}"] <= in_requests
+
+
+def test_metrics_labels_do_not_come_from_the_request(client: TestClient) -> None:
+    client.get('/secret"path')
+    client.get("/another/one")
+    client.request("BREW", "/health")
+    client.post("/search?token=abc", json={"query": "zebra", "filters": {"source": "giraffe"}})
+
+    assert request_counts(metrics_of(client)) == {
+        '{method="GET",route="unmatched",status="404"}': 2,
+        '{method="other",route="/health",status="405"}': 1,
+        '{method="POST",route="/search",status="200"}': 1,
+    }
+    text = client.get("/metrics").text
+    assert not [word for word in ("secret", "abc", "zebra", "giraffe", "BREW") if word in text]
+
+
+def test_a_body_refused_by_the_middleware_is_counted_under_its_route(index: CorpusIndex) -> None:
+    client = TestClient(create_app(index, api=ApiSettings(max_body_bytes=2048)))
+    client.post("/search", content=padded_search(2049))
+    samples = metrics_of(client)
+    assert request_counts(samples) == {'{method="POST",route="/search",status="413"}': 1}
+    assert not [series for series in samples if series.startswith("rag_stage")]
+
+
+def test_metrics_count_answers_by_their_citations(index: CorpusIndex) -> None:
+    replies = ["Ready again [1].", "Ready again.", "Ready [1].", INSUFFICIENT_CONTEXT_ANSWER]
+    client = ask_client(index, ScriptedChatModel(replies))
+    for _ in replies:
+        assert client.post("/ask", json={"question": QUESTION}).status_code == 200
+
+    samples = metrics_of(client)
+    assert {s: n for s, n in samples.items() if s.startswith("rag_answers")} == {
+        'rag_answers_total{result="cited"}': 2,
+        'rag_answers_total{result="declined"}': 1,
+        'rag_answers_total{result="uncited"}': 1,
+    }
+    for stage in ("retrieval", "generation"):
+        assert samples[f'rag_stage_duration_seconds_count{{stage="{stage}",outcome="ok"}}'] == 4
+
+
+def test_failed_stages_and_unexpected_errors_are_counted(index: CorpusIndex) -> None:
+    client = ask_client(index, http_model(httpx.MockTransport(_refuse)))
+    assert client.post("/ask", json={"question": QUESTION}).status_code == 503
+    samples = metrics_of(client)
+    assert samples['rag_stage_duration_seconds_count{stage="retrieval",outcome="ok"}'] == 1
+    assert samples['rag_stage_duration_seconds_count{stage="generation",outcome="error"}'] == 1
+    assert not [series for series in samples if series.startswith("rag_answers")]
+
+    broken = replace(index, retriever=_FailingRetriever(RuntimeError("secret detail")))
+    client = TestClient(create_app(broken))
+    assert client.post("/search", json={"query": "x"}).status_code == 500
+    samples = metrics_of(client)
+    assert samples['rag_stage_duration_seconds_count{stage="retrieval",outcome="error"}'] == 1
+    assert request_counts(samples) == {'{method="POST",route="/search",status="500"}': 1}
+
+
+def test_metrics_lose_no_update_across_threads() -> None:
+    metrics = ServiceMetrics()
+
+    def work(_: int) -> None:
+        for _ in range(500):
+            with metrics.time_stage("retrieval"):
+                pass
+
+    with ThreadPoolExecutor(8) as pool:
+        list(pool.map(work, range(8)))
+    assert 'rag_stage_duration_seconds_count{stage="retrieval",outcome="ok"} 4000' in (
+        metrics.render()
+    )

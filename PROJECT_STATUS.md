@@ -57,8 +57,8 @@ src/rag_system/
   corpus_index.py  build_corpus_index -> CorpusIndex (documents, retriever, skipped files), shared by
                    `ask` and `serve`; reuses a stored collection after checking its chunk ids;
                    index_corpus (embed missing chunks, skip stored ones, remove stale ones)
-  api/             create_app(index, chat_model, generation): GET /health, POST /search, POST /ask;
-                   schemas, errors.py (all exception -> HTTP mapping), middleware.py (request id,
+  api/             create_app(index, chat_model, generation): GET /health, POST /search, POST /ask,
+                   GET /metrics (metrics.py: Prometheus text format, fixed label values); schemas, errors.py (all exception -> HTTP mapping), middleware.py (request id,
                    one log line per request, last-resort 500)
   observability.py JsonFormatter, configure_json_logging, request_id_var (context variable)
   cli.py           ... | ask <corpus> "<question>" [--retriever --top-k --context-chars --filter KEY=VALUE]
@@ -89,7 +89,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, and optional judged groundedness and relevance (`--judge`, ADR 0018), neither yet run on a real model) |
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
-| 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit; no ingestion endpoint, no metrics) |
+| 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
 | 14 | Documentation and deployment | Partial (README with benchmark tables, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
 
@@ -287,8 +287,17 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   Fixed settings, `RAG_*` ignored. 5 new test cases: the README block equals the output, and the means
   equal the recorded rows.
 
+- 2026-12-29 (session 26): `GET /metrics` for `serve` (`api/metrics.py`), in the Prometheus text format:
+  requests by method, route and status, retrieval and generation calls by outcome (count and duration sum
+  each), and answers by cited / uncited / declined. The retriever and the chat model are wrapped in
+  `create_app`; the pipeline is unchanged. Label values come from fixed sets only. Own implementation,
+  no new dependency. 6 new test cases, and the real `serve` process test reads it. ADR 0009 addendum.
+
 ## Known bugs and limitations
 
+- `/metrics` has counts and duration sums only, so averages but no percentiles, and has no
+  authentication, like the rest of the API. The format was checked by a test's pattern, not by a real
+  Prometheus server. Retries inside the model clients are part of the generation time, not counted apart.
 - The demo's question was chosen because the methods differ on it, and its answers are prepared. It reads
   the benchmark from the repository folder (`--benchmark DIR` elsewhere); a wheel does not contain it.
 - Judge scores have only been produced from scripted verdicts. They depend on the judge, are not
@@ -366,8 +375,7 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - Query type in v2 is carried only by the id prefix (`id-` / `para-`), because the dataset
   format rejects extra fields; the tests enforce what each prefix promises.
 - pgvector scores are single precision: exact in-memory ties can come back in another order (ADR
-  0012). One connection per store, shared by `serve`'s worker threads (psycopg serializes them), no
-  pool; no ANN index.
+  0012). No ANN index.
 - A pgvector collection is bound to one embedding model and one chunking; other settings need
   another `RAG_STORAGE__COLLECTION`, or `collections --drop` and a new `index` (no `--replace`). Running `index`
   while `serve` is up can make it return chunks of files it did not load; restart `serve` after
@@ -377,6 +385,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-29 (session 26): `pytest` 859 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as three parallel parts; ruff, ruff format, mypy (68 source files) clean. No live model run.
 
 2026-12-28 (session 25): `pytest` 853 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as three parallel parts; ruff, ruff format, mypy (67 source files) clean; `python -m
@@ -544,11 +555,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-28 either. The previous fallback, a `demo`
-command without a model server, is done. Without Docker, take this instead: `GET /metrics` for `serve`,
-the open part of step 12. Counters and latency sums per route and status and per pipeline stage
-(retrieval, generation), in the Prometheus text format, without question text or other request data as
-labels; decide between a small own implementation and `prometheus-client` in ADR 0009's addendum.)
+(Carried over: Docker Desktop was not running on 2026-12-29 either. The previous fallback, `GET /metrics`,
+is done. Without Docker, take this instead: a per-query comparison of two retrieval configurations on one
+dataset. The records hold means only, so nothing shows which queries a reranker or the hybrid helped and
+which it hurt. Report per query the rank of the first relevant chunk under both, the wins, losses and
+ties, and the same split by the `id-` / `para-` groups. No model server needed.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on
