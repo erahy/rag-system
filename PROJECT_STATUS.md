@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-28 (session 25)
+Last updated: 2026-12-29 (session 27)
 
 ## Objective
 
@@ -87,7 +87,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 7 | Hybrid retrieval | Done (BM25 + RRF hybrid, recorded on Driftwood; no semantic embedder run yet) |
 | 8 | Reranking | Partial (protocol, composition, `--reranker` on `evaluate` and `ask`, lexical baseline measured on Driftwood v2; HTTP client for rerank servers, ADR 0014, tested with scripted servers only; no reranking model has run) |
 | 9 | Evaluation datasets and metrics | Partial (metrics, report runner, Driftwood v1 (31 queries) and v2 (11 docs, 64 queries: v1 + 20 identifier + 13 paraphrase); answer scoring by citations, `evaluate-answers`, and optional judged groundedness and relevance (`--judge`, ADR 0018), neither yet run on a real model) |
-| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total) |
+| 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total; `compare` shows per query what one row gained or lost against another) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
@@ -293,7 +293,16 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   `create_app`; the pipeline is unchanged. Label values come from fixed sets only. Own implementation,
   no new dependency. 6 new test cases, and the real `serve` process test reads it. ADR 0009 addendum.
 
+- 2026-12-29 (session 27): `python -m rag_system compare RESULTS [BASELINE CANDIDATE] [--group PREFIX]`
+  (`evaluation/comparison.py`): queries whose first relevant chunk moved up or down between two recorded rows,
+  counts per query-id group, and an exact sign test. The records already held the ranks, so no schema change
+  and no re-run. It confirms the counts the README had for reranked BM25 (9 better, 4 worse, p = 0.27). 16 new
+  test cases, one of which keeps the README block equal to the output. ADR 0004 addendum.
+
 ## Known bugs and limitations
+
+- `compare` looks at the first relevant chunk only; a query with several passages can lose recall and count as
+  the same. Its sign test is not corrected for looking at several groups.
 
 - `/metrics` has counts and duration sums only, so averages but no percentiles, and has no
   authentication, like the rest of the API. The format was checked by a test's pattern, not by a real
@@ -385,6 +394,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-29 (session 27): `pytest` 875 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
 
 2026-12-29 (session 26): `pytest` 859 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as three parallel parts; ruff, ruff format, mypy (68 source files) clean. No live model run.
@@ -555,11 +567,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-29 either. The previous fallback, `GET /metrics`,
-is done. Without Docker, take this instead: a per-query comparison of two retrieval configurations on one
-dataset. The records hold means only, so nothing shows which queries a reranker or the hybrid helped and
-which it hurt. Report per query the rank of the first relevant chunk under both, the wins, losses and
-ties, and the same split by the `id-` / `para-` groups. No model server needed.)
+(Carried over: Docker Desktop was not running on 2026-12-29 either. The previous fallback, the per-query
+comparison, is done. Without Docker, take this instead: `docs/architecture.md`, which Week 6 asks for. One
+Mermaid diagram of the indexing path and one of the question path (retrieve, rerank, context, model,
+citations), with the module that does each step and the ADR behind it, checked against the imports in
+`src/rag_system`, and linked from the README. Move the long "What exists today" list below the setup.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

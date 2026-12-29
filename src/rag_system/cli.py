@@ -6,6 +6,8 @@
 - ``python -m rag_system evaluate <corpus> <dataset>``: run one retrieval experiment (dense, BM25
   or hybrid, optionally reranked), print its metrics and optionally append the record to a
   results file.
+- ``python -m rag_system compare <results> [BASELINE CANDIDATE]``: list the rows of a results
+  file, or show which queries one recorded run ranks better or worse than another.
 - ``python -m rag_system ask <corpus> "<question>"``: retrieve (and optionally rerank) passages
   from a corpus, ask the configured chat model (``RAG_GENERATION__*``) and print the answer with
   numbered citations.
@@ -71,11 +73,16 @@ from rag_system.evaluation import (
     ExperimentError,
     ExperimentRecord,
     JudgeUnavailableError,
+    NotComparableError,
+    QueryComparison,
     ResumeMismatchError,
     append_record,
+    compare_records,
     evaluate_answers,
     load_dataset,
+    load_records,
     run_experiment,
+    summarize,
 )
 from rag_system.evaluation.experiment import (
     CorpusFingerprint,
@@ -173,6 +180,27 @@ def _parser() -> argparse.ArgumentParser:
     )
     evaluate.add_argument(
         "--output", type=Path, help="Append the experiment record to this JSONL file."
+    )
+
+    compare = commands.add_parser(
+        "compare",
+        help="Compare two recorded retrieval runs query by query.",
+        description=(
+            "Reads RESULTS, written by evaluate --output. Without row numbers it lists the rows. "
+            "With two it counts the queries whose first relevant chunk the CANDIDATE row ranks "
+            "higher (better) or lower (worse) than the BASELINE row, and lists them. Nothing is "
+            "run again. Both rows need the same corpus, dataset and cut-offs."
+        ),
+    )
+    compare.add_argument("results", type=Path, metavar="RESULTS", help="JSONL results file.")
+    compare.add_argument("baseline", type=int, nargs="?", metavar="BASELINE", help="Row number.")
+    compare.add_argument("candidate", type=int, nargs="?", metavar="CANDIDATE", help="Row number.")
+    compare.add_argument(
+        "--group",
+        action="append",
+        default=[],
+        metavar="PREFIX",
+        help="Also count the queries whose id starts with PREFIX (repeatable).",
     )
 
     ask = commands.add_parser(
@@ -513,6 +541,62 @@ def _print_record(record: ExperimentRecord, out: TextIO) -> None:
         print(f"  {name:<14} {record.mean[name]:.3f}", file=out)
     if record.missed:
         print(f"queries with missed passages: {len(record.missed)}", file=out)
+
+
+def _compare(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
+    try:
+        records = load_records(args.results)
+    except (OSError, ValueError) as exc:
+        print(f"error: cannot read {args.results}: {exc}", file=err)
+        return EXIT_USAGE
+    if args.baseline is None:
+        for number, record in enumerate(records, start=1):
+            print(f"{number:>3}  MRR {record.mean['mrr']:.3f}  {record.label()}", file=out)
+        return EXIT_OK
+    if args.candidate is None:
+        print("error: compare needs two row numbers, or none to list the rows", file=err)
+        return EXIT_USAGE
+    for number in (args.baseline, args.candidate):
+        if not 1 <= number <= len(records):
+            print(f"error: no row {number}: {args.results} has {len(records)} rows", file=err)
+            return EXIT_USAGE
+    baseline, candidate = records[args.baseline - 1], records[args.candidate - 1]
+    try:
+        comparisons = compare_records(baseline, candidate)
+    except NotComparableError as exc:
+        print(f"error: rows {args.baseline} and {args.candidate}: {exc}", file=err)
+        return EXIT_USAGE
+
+    print(f"baseline   row {args.baseline}: {baseline.label()}", file=out)
+    print(f"candidate  row {args.candidate}: {candidate.label()}", file=out)
+    print(f"rank of the first relevant chunk in the top {max(baseline.k_values)}\n", file=out)
+    print(
+        f"{'queries':<12}{'count':>6}{'better':>8}{'worse':>7}{'same':>6}{'sign test p':>13}"
+        f"{'MRR':>17}",
+        file=out,
+    )
+    for row in summarize(comparisons, args.group):
+        print(
+            f"{row.name:<12}{row.queries:>6}{row.better:>8}{row.worse:>7}{row.same:>6}"
+            f"{row.sign_test_p:>13.3f}{row.baseline_mrr:>8.3f} -> {row.candidate_mrr:.3f}",
+            file=out,
+        )
+    for title, gain in (("better", 1), ("worse", -1)):
+        changed = [c for c in comparisons if c.gain == gain]
+        if changed:
+            print(f"\n{title}", file=out)
+            _print_rank_changes(changed, out)
+    return EXIT_OK
+
+
+def _print_rank_changes(changed: Sequence[QueryComparison], out: TextIO) -> None:
+    width = max(len(c.query_id) for c in changed)
+    for c in changed:
+        before, after = (
+            "not found" if rank is None else str(rank)
+            for rank in (c.baseline_rank, c.candidate_rank)
+        )
+        print(f"  {c.query_id:<{width}}  {before} -> {after}", file=out)
 
 
 def _generation_settings(args: argparse.Namespace) -> GenerationSettings:
@@ -1111,6 +1195,8 @@ def _dispatch(args: argparse.Namespace, out: TextIO, err: TextIO) -> int:
         return _ingest(args, out, err)
     if args.command == "evaluate":
         return _evaluate(args, out, err)
+    if args.command == "compare":
+        return _compare(args, out, err)
     if args.command == "ask":
         return _ask(args, out, err)
     if args.command == "evaluate-answers":

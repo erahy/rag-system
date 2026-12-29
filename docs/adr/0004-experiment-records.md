@@ -54,3 +54,19 @@ separate concern.
   grow before small differences are reported as improvements.
 - Changing a corpus file or a query invalidates earlier records; they stay in the file but are no
   longer comparable, and the regression test fails until baselines are re-recorded.
+
+## Addendum (2026-12-29): comparing two records query by query
+
+Means hide which queries a change helped and which it hurt. `compare RESULTS BASELINE CANDIDATE` pairs the
+queries of two rows by the rank of their first relevant chunk and counts better, worse and same, for all
+queries and per query-id prefix.
+
+- The records needed no new field: `per_query` holds each reciprocal rank, and its inverse is the rank.
+  Rounding to six decimals keeps that exact below rank 1000, far deeper than any recorded cut-off.
+- Rows are named by their position in the file, because two rows can have the same label (a re-recorded
+  run). Rows that fail `comparable_with` are refused.
+- An exact two-sided sign test stands beside the counts. It needs no assumption about how large a gain is,
+  and shows that 9 better and 4 worse (p = 0.27) is weak evidence. It is not corrected for looking at several
+  groups, and it ignores how far a query moved, which is why the MRR stands next to it.
+- Only the first relevant chunk counts. A query with several passages can change its recall while its row
+  says "same".

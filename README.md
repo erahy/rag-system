@@ -119,6 +119,8 @@ A modular retrieval-augmented generation (RAG) system, built step by step.
   prints its metrics (`--retriever dense|bm25|hybrid`, default `dense`; `--bm25-k1`,
   `--bm25-b`, `--rrf-k`, `--candidate-depth`; `--reranker lexical_coverage` or `http` with
   `--rerank-depth N`, off by default; `--output results.jsonl` appends the record);
+  `python -m rag_system compare results.jsonl 2 7` shows which queries one recorded run ranks better or
+  worse than another (see [Reranking](#reranking-lexical-baseline));
   `python -m rag_system ask <corpus> "<question>"` answers a question with numbered citations
   (BM25 by default, same retriever and reranker options); `python -m rag_system evaluate-answers
   <corpus> <dataset>` scores a chat model's answers on a dataset (`--judge` adds groundedness and
@@ -614,6 +616,47 @@ How to read it:
 - The 13 paraphrased queries stay near the floor (Recall@5 0.154 or 0.231 in every row, one
   query lower after reranking on recursive 1000/150); a term matcher cannot help there by
   construction.
+
+`compare` shows the queries behind such means, from the recorded rows and without running anything
+again. Without row numbers it lists the rows of the file; `--group PREFIX` splits by query id:
+
+```powershell
+.venv\Scripts\python -m rag_system compare benchmarks/driftwood/v2/results.jsonl 2 7 --group id- --group para-
+```
+
+```text
+baseline   row 2: bm25:k1=1.2,b=0.75 markdown size=300 overlap=50
+candidate  row 7: rerank:lexical-coverage:idw=2,depth=20[bm25:k1=1.2,b=0.75] markdown size=300 overlap=50
+rank of the first relevant chunk in the top 10
+
+queries      count  better  worse  same  sign test p              MRR
+all             64       9      4    51        0.267   0.630 -> 0.660
+id-             20       6      0    14        0.031   0.768 -> 0.900
+para-           13       1      2    10        1.000   0.157 -> 0.159
+other           31       2      2    27        1.000   0.739 -> 0.715
+
+better
+  db-location          3 -> 2
+  lease-length         4 -> 3
+  id-e2017             3 -> 1
+  id-e3001             2 -> 1
+  id-e1093             3 -> 2
+  id-max-jobs          5 -> 2
+  id-synchronous-full  2 -> 1
+  id-purge-dry-run     2 -> 1
+  para-preflight       4 -> 3
+
+worse
+  worker-dies        3 -> 6
+  windows-onedrive   1 -> 6
+  para-lost-claim    8 -> 9
+  para-batch-claims  6 -> 8
+```
+
+A sign test asks how often a split this uneven would come up if a changed query were equally likely
+to gain or lose. For all queries that is 27% of the time, so the higher mean MRR is no evidence of a
+general improvement. The 6 to 0 split of the identifier queries is stronger, but it is one of four rows
+looked at here, and the queries were written for this project.
 
 So on this benchmark the lexical baseline is useful for identifier lookups and not as a general
 second stage. It is kept as the reference a model-backed reranker has to beat, measured on the
