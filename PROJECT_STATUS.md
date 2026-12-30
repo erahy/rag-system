@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-29 (session 27)
+Last updated: 2026-12-30 (session 28)
 
 ## Objective
 
@@ -91,7 +91,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with benchmark tables, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -299,7 +299,17 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   and no re-run. It confirms the counts the README had for reranked BM25 (9 better, 4 worse, p = 0.27). 16 new
   test cases, one of which keeps the README block equal to the output. ADR 0004 addendum.
 
+- 2026-12-30 (session 28): `docs/architecture.md`: the indexing and question paths as Mermaid diagrams, and what
+  each module does and uses, with its ADRs. `tests/test_architecture.py` (4 test cases) compares the table with the
+  imports, refuses cycles, and checks that nothing `api` reaches imports `evaluation`. That last rule was broken:
+  `build_retriever` lived in `evaluation/experiment.py`, so `serve` and `ask` loaded the evaluation package. It is
+  now in `corpus_index.py`; behaviour and recorded rows are unchanged. README: quick start and a plain statement of
+  what has never run on a real model at the top; the module list moved below the benchmark.
+
 ## Known bugs and limitations
+
+- The diagrams are written by hand; only the module table is checked against the code.
+- The repository has no LICENSE file, so nobody else may legally reuse the code (the owner's choice to make).
 
 - `compare` looks at the first relevant chunk only; a query with several passages can lose recall and count as
   the same. Its sign test is not corrected for looking at several groups.
@@ -394,6 +404,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-30 (session 28): `pytest` 879 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as eight parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
 
 2026-12-29 (session 27): `pytest` 875 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
@@ -567,11 +580,9 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-29 either. The previous fallback, the per-query
-comparison, is done. Without Docker, take this instead: `docs/architecture.md`, which Week 6 asks for. One
-Mermaid diagram of the indexing path and one of the question path (retrieve, rerank, context, model,
-citations), with the module that does each step and the ADR behind it, checked against the imports in
-`src/rag_system`, and linked from the README. Move the long "What exists today" list below the setup.)
+(Carried over: Docker Desktop was not running on 2026-12-30 either. The previous fallback, `docs/architecture.md`,
+is done. Without Docker, take this instead: release preparation. Go through the definition of done point by point
+against the code and write `CHANGELOG.md`, as agent-orchestrator did on 2026-12-30. No tag.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on
