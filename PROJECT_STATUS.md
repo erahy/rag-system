@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-30 (session 28)
+Last updated: 2026-12-30 (session 29)
 
 ## Objective
 
@@ -91,7 +91,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image) |
+| 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, `docs/modules.md`, `CHANGELOG.md`, documentation tests, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image, no release) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -306,6 +306,27 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   now in `corpus_index.py`; behaviour and recorded rows are unchanged. README: quick start and a plain statement of
   what has never run on a real model at the top; the module list moved below the benchmark.
 
+- 2026-12-30 (session 29): release preparation, no tag. `CHANGELOG.md` (what works, what the benchmark says,
+  what is unverified, known limits). The module inventory moved from the README to `docs/modules.md`. New
+  `tests/test_documentation.py`: the README's settings table and `.env.example` against the settings classes, both
+  Python examples with their printed output, links and sections of four documents, and the version. All 36 settings
+  were already documented correctly. 8 new test cases; the link test of `test_architecture.py` is one of them now.
+
+## Definition of done, checked on 2026-12-30
+
+| # | Point | State |
+|---|---|---|
+| 1 | Working end-to-end implementation | Met with scripted replies and lexical retrieval; **open** for real chat, embedding and reranking models |
+| 2 | Documented architecture | Met (`docs/architecture.md`, `docs/modules.md`, ADRs 0001-0018) |
+| 3 | Reproducible setup | Partly: README, `compose.yaml` for the database; **open**: no image for the application. Dependency ranges, no lock file |
+| 4 | Automated tests of critical functions | Met (see Test status) |
+| 5 | Error handling and logging | Met (typed errors, one HTTP error format, JSON logs, metrics) |
+| 6 | Runnable demonstration | Met (`demo`, output compared with the README) |
+| 7 | Limits and trade-offs documented | Met (`CHANGELOG.md`, this file, ADRs) |
+| 8 | Complete README with examples | Met; the Python examples are run by a test |
+| 9 | No placeholders for advertised functions | Met (no TODO, stub or fake provider in `src`; the hashing embedder and the lexical reranker are named as baselines) |
+| 10 | Stable versioned release | **Open**: version 0.1.0, no tag (needs the owner's sign-off); no LICENSE file (the owner's choice) |
+
 ## Known bugs and limitations
 
 - The diagrams are written by hand; only the module table is checked against the code.
@@ -404,6 +425,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2026-12-30 (session 29): `pytest` 886 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
 
 2026-12-30 (session 28): `pytest` 879 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as eight parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
@@ -580,9 +604,11 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-30 either. The previous fallback, `docs/architecture.md`,
-is done. Without Docker, take this instead: release preparation. Go through the definition of done point by point
-against the code and write `CHANGELOG.md`, as agent-orchestrator did on 2026-12-30. No tag.)
+(Carried over: Docker Desktop was not running on 2026-12-30 either. The previous fallback, release preparation,
+is done. Without Docker, take this instead, for the integration milestone of Week 5: `serve` as a process with
+hybrid retrieval, the HTTP reranker and `/ask`, against one scripted HTTP server that answers `/embeddings`, `/rerank`
+and `/chat/completions`, then each of the three failing in turn, checked through the status codes and `/metrics`. No
+test runs all three clients together yet.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

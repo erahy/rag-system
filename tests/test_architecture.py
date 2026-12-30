@@ -56,9 +56,3 @@ def test_the_pipeline_does_not_depend_on_its_evaluation() -> None:
         reached |= more
     assert "retrieval" in reached
     assert not reached & {"evaluation", "demo", "cli"}
-
-
-def test_every_link_of_the_document_exists() -> None:
-    links = re.findall(r"\]\(([^)#]+)\)", DOCUMENT.read_text(encoding="utf-8"))
-    assert links
-    assert [link for link in links if not (DOCUMENT.parent / link).exists()] == []
