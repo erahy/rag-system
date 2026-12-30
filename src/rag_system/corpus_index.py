@@ -11,14 +11,20 @@ from pathlib import Path
 from typing import Final
 
 from rag_system.chunking import build_chunker
-from rag_system.config import ChunkingSettings, RerankingSettings, RetrievalSettings
+from rag_system.config import (
+    ChunkingSettings,
+    RerankingSettings,
+    RetrievalMethod,
+    RetrievalSettings,
+    StorageSettings,
+)
 from rag_system.embeddings import Embedder
-from rag_system.evaluation.experiment import build_retriever
 from rag_system.ingestion import IngestFailure, ingest_directory
 from rag_system.models import Chunk, Document
-from rag_system.retrieval import DenseRetriever
+from rag_system.reranking import RerankingRetriever, build_reranker
+from rag_system.retrieval import BM25Retriever, DenseRetriever, HybridRetriever
 from rag_system.retrieval.base import Retriever
-from rag_system.storage import StorageError, VectorStore
+from rag_system.storage import StorageError, VectorStore, build_store
 
 INDEX_BATCH_SIZE: Final = 256
 """Chunks embedded and stored per transaction by :func:`index_corpus`; an interrupted run keeps
@@ -111,6 +117,66 @@ def build_corpus_index(
         chunk_count=len(chunks),
         retriever=build_retriever(retrieval, embedder, chunks, reranking, dense_store),
         failures=ingested.failures,
+    )
+
+
+def build_retriever(
+    settings: RetrievalSettings,
+    embedder: Embedder | None,
+    chunks: Sequence[Chunk],
+    reranking: RerankingSettings | None = None,
+    store: VectorStore | None = None,
+) -> Retriever:
+    """Index ``chunks`` with the configured method.
+
+    Dense and hybrid retrieval embed ``chunks`` into a new exact in-memory store, unless ``store``
+    is given: it must already hold exactly these chunks (a pgvector collection filled by
+    :func:`index_corpus`) and is searched without embedding them again.
+    BM25 always indexes ``chunks`` in memory. With ``reranking``, the retriever is wrapped so that
+    its candidates are reranked.
+
+    Raises:
+        ValueError: the method needs an embedder and ``embedder`` is ``None``.
+        EmbeddingMismatchError: ``store`` holds vectors of another model.
+    """
+    retriever = _first_stage_retriever(settings, embedder, chunks, store)
+    if reranking is None:
+        return retriever
+    return RerankingRetriever(
+        retriever, build_reranker(reranking), candidate_depth=reranking.candidate_depth
+    )
+
+
+def _first_stage_retriever(
+    settings: RetrievalSettings,
+    embedder: Embedder | None,
+    chunks: Sequence[Chunk],
+    store: VectorStore | None = None,
+) -> Retriever:
+    dense: DenseRetriever | None = None
+    if settings.uses_embeddings:
+        if embedder is None:
+            raise ValueError(f"{settings.method.value} retrieval needs an embedder")
+        if store is None:
+            dense = DenseRetriever(embedder, build_store(StorageSettings(), embedder))
+            dense.index(chunks)
+        else:
+            dense = DenseRetriever(embedder, store)
+        if settings.method is RetrievalMethod.DENSE:
+            return dense
+
+    assert settings.bm25 is not None
+    keyword = BM25Retriever(k1=settings.bm25.k1, b=settings.bm25.b)
+    keyword.index(chunks)
+    if settings.method is RetrievalMethod.BM25:
+        return keyword
+
+    assert dense is not None
+    assert settings.fusion is not None
+    return HybridRetriever(
+        [dense, keyword],
+        rrf_k=settings.fusion.rrf_k,
+        candidate_depth=settings.fusion.candidate_depth,
     )
 
 

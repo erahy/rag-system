@@ -12,7 +12,7 @@ from rag_system.config import (
     RetrievalMethod,
     RetrievalSettings,
 )
-from rag_system.evaluation.experiment import build_retriever
+from rag_system.corpus_index import build_retriever
 from rag_system.generation import (
     INSUFFICIENT_CONTEXT_ANSWER,
     SYSTEM_PROMPT,

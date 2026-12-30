@@ -3,8 +3,8 @@
 import pytest
 
 from rag_system.config import RerankingSettings, RetrievalMethod, RetrievalSettings
+from rag_system.corpus_index import build_retriever
 from rag_system.evaluation import EvalQuery, evaluate_retrieval
-from rag_system.evaluation.experiment import build_retriever
 from rag_system.models import Chunk, Document
 from rag_system.reranking import (
     LexicalCoverageReranker,
