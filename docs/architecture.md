@@ -98,3 +98,4 @@ What the graph is meant to keep true:
 The CLI column is for `ask`. `evaluate-answers` exits with 1 once it has scored something, and keeps the scores.
 
 Error responses never contain provider details; those are in the log under the same request id.
+`tests/test_serve_models.py` runs `serve` against scripted embedding, rerank and chat servers and lets each fail in turn.

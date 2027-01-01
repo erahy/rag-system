@@ -2,19 +2,13 @@
 
 import io
 import json
-import os
-import socket
-import subprocess
-import sys
-import time
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Iterator
 from pathlib import Path
 
-import httpx
 import pytest
 
 from rag_system.cli import EXIT_FAILURES, EXIT_USAGE, main
+from tests.served_process import environment_without_rag_settings, free_port, serving
 
 CORPUS = Path(__file__).resolve().parents[1] / "benchmarks" / "driftwood" / "corpus"
 
@@ -23,13 +17,6 @@ def run(*argv: str) -> tuple[int, str, str]:
     out, err = io.StringIO(), io.StringIO()
     code = main(["serve", *argv], out=out, err=err)
     return code, out.getvalue(), err.getvalue()
-
-
-def free_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        port: int = sock.getsockname()[1]
-    return port
 
 
 @pytest.mark.parametrize(
@@ -70,47 +57,6 @@ def test_embedding_failure_while_indexing_exits_1(monkeypatch: pytest.MonkeyPatc
     code, _, err = run(str(CORPUS), "--retriever", "dense")
     assert code == EXIT_FAILURES
     assert "embedding failed" in err
-
-
-def environment_without_rag_settings(**settings: str) -> dict[str, str]:
-    """The current environment without RAG_* variables, plus ``settings``."""
-    env = {k: v for k, v in os.environ.items() if not k.upper().startswith("RAG_")}
-    env.update(settings)
-    return env
-
-
-@contextmanager
-def serving(
-    *args: str, cwd: Path, log_path: Path, env: Mapping[str, str] | None = None
-) -> Iterator[httpx.Client]:
-    """Run ``python -m rag_system serve ARGS`` on a free port until the block ends.
-
-    Yields a client once ``/health`` answers; stderr goes to ``log_path``. The process is
-    terminated on exit.
-    """
-    port = free_port()
-    argv = [sys.executable, "-m", "rag_system", "serve", *args, "--port", str(port)]
-    process_env = dict(env) if env is not None else environment_without_rag_settings()
-    with (
-        log_path.open("w", encoding="utf-8") as log,
-        subprocess.Popen(
-            argv, stdout=subprocess.DEVNULL, stderr=log, cwd=cwd, env=process_env
-        ) as app,
-        httpx.Client(base_url=f"http://127.0.0.1:{port}", timeout=5, trust_env=False) as client,
-    ):
-        try:
-            deadline = time.monotonic() + 30
-            while True:
-                try:
-                    client.get("/health")
-                    break
-                except httpx.ConnectError:
-                    assert app.poll() is None, log_path.read_text(encoding="utf-8")
-                    assert time.monotonic() < deadline, "server did not start within 30 s"
-                    time.sleep(0.1)
-            yield client
-        finally:
-            app.terminate()
 
 
 def test_served_process_answers_over_http_and_logs_json(tmp_path: Path) -> None:

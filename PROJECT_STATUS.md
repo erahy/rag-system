@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2026-12-30 (session 29)
+Last updated: 2027-01-01 (session 30)
 
 ## Objective
 
@@ -90,7 +90,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 10 | Retrieval experimentation | Partial (experiment records with fingerprints, `evaluate` CLI, v1: 4 dense, 2 BM25, 2 hybrid rows; v2: dense/BM25/hybrid on markdown 300/50 and recursive 1000/150; `--retriever`; v2 also has 4 reranked rows, 18 recorded rows in total; `compare` shows per query what one row gained or lost against another) |
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
-| 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
+| 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection and all three model clients against a scripted server that fails in turn; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
 | 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, `docs/modules.md`, `CHANGELOG.md`, documentation tests, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image, no release) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
@@ -312,7 +312,14 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   Python examples with their printed output, links and sections of four documents, and the version. All 36 settings
   were already documented correctly. 8 new test cases; the link test of `test_architecture.py` is one of them now.
 
-## Definition of done, checked on 2026-12-30
+- 2027-01-01 (session 30): `tests/test_serve_models.py`: `serve` as a process with hybrid retrieval, the HTTP reranker and
+  `/ask`, against one scripted server that answers as the embedding, rerank and chat servers. A full answer passes through
+  all three; each of them fails in three ways (no response, HTTP 500, unusable reply), checked through the status code,
+  the error type, what was still called, the log line of the request and `/metrics`; one failed request is retried
+  unnoticed; each server gets only its own API key. 14 new test cases, no change in `src`. The process helper moved from
+  `test_cli_serve.py` to `tests/served_process.py`.
+
+## Definition of done, checked on 2026-12-30, updated 2027-01-01
 
 | # | Point | State |
 |---|---|---|
@@ -425,6 +432,9 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   backend, ADR 0013); no persistence or incremental deletes API.
 
 ## Test status
+
+2027-01-01 (session 30): `pytest` 900 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as three parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
 
 2026-12-30 (session 29): `pytest` 886 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
@@ -604,11 +614,10 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2026-12-30 either. The previous fallback, release preparation,
-is done. Without Docker, take this instead, for the integration milestone of Week 5: `serve` as a process with
-hybrid retrieval, the HTTP reranker and `/ask`, against one scripted HTTP server that answers `/embeddings`, `/rerank`
-and `/chat/completions`, then each of the three failing in turn, checked through the status codes and `/metrics`. No
-test runs all three clients together yet.)
+(Carried over: Docker Desktop was not running on 2027-01-01 either. The previous fallback, `serve` against three
+failing model servers, is done. Without Docker, the one gap left that needs neither a model nor a container is a setup
+with pinned versions: the dependency ranges in `pyproject.toml` are open and nothing records which
+versions the suite passed with (definition of done, point 3). A constraints file that CI installs with would close it.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on
