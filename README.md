@@ -26,7 +26,7 @@ Needs Python 3.12 or newer, and no model server, database or key:
 git clone https://github.com/erahy/rag-system
 cd rag-system
 python -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[dev]" -c constraints.txt
 .venv\Scripts\python -m rag_system demo
 ```
 
@@ -40,10 +40,13 @@ Requires Python 3.12 or newer (CI runs ruff, mypy and pytest on Ubuntu with 3.12
 
 ```powershell
 python -m venv .venv
-.venv\Scripts\python -m pip install -e ".[dev]"
+.venv\Scripts\python -m pip install -e ".[dev]" -c constraints.txt
 ```
 
 On Linux or macOS use `.venv/bin/python` instead of `.venv\Scripts\python`.
+
+`constraints.txt` pins the versions the checks last passed with, and CI installs the same ones. Without
+`-c constraints.txt`, pip takes the newest versions that the ranges in `pyproject.toml` allow.
 
 Copy `.env.example` to `.env` to change the defaults.
 

@@ -1,6 +1,6 @@
 # Project Status: rag-system
 
-Last updated: 2027-01-01 (session 30)
+Last updated: 2027-01-02 (session 31)
 
 ## Objective
 
@@ -91,7 +91,7 @@ Key invariant: `Document.text` is the normalized text and every chunk satisfies
 | 11 | Generation and citations | Done in code (context assembly, cited answers with exact offsets and PDF pages (ADR 0016), `ask` CLI); chat client tested with mocked HTTP only, no live model run |
 | 12 | API and observability | Partial (FastAPI `/health`, `/search`, `/ask` over an in-memory index, JSON request logs with request ids, request body limit, `/metrics` in the Prometheus text format; no ingestion endpoint) |
 | 13 | Integration testing | Partial (tests drive real `serve` processes over HTTP, including a restart on a pgvector collection and all three model clients against a scripted server that fails in turn; corpus-to-answer tests with the scripted model; GitHub Actions runs every check on Ubuntu with Python 3.12 and 3.14) |
-| 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, `docs/modules.md`, `CHANGELOG.md`, documentation tests, ADRs 0001-0018, CI badge, `compose.yaml` for pgvector; no app image, no release) |
+| 14 | Documentation and deployment | Partial (README with a quick start and benchmark tables, `docs/architecture.md` with two diagrams and a module table that a test keeps equal to the imports, `demo` command without a model server whose output is checked against the README, `ask` and HTTP sections, `docs/modules.md`, `CHANGELOG.md`, documentation tests, ADRs 0001-0018, `constraints.txt` with the versions CI installs, CI badge, `compose.yaml` for pgvector; no app image, no release) |
 
 Delivery schedule position (2026-12-17): Week 3 (Advanced capabilities, Dec 17–23). Week 3's RAG items
 (provider abstraction, retrieval improvements) exist in code; what Week 3 still needs is a semantic
@@ -319,13 +319,19 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
   unnoticed; each server gets only its own API key. 14 new test cases, no change in `src`. The process helper moved from
   `test_cli_serve.py` to `tests/served_process.py`.
 
-## Definition of done, checked on 2026-12-30, updated 2027-01-01
+- 2027-01-02 (session 31): `constraints.txt` with the exact version of every installed package, direct or not. CI and
+  the README install with it, and CI fails if a package is installed that the file does not pin. The versions are
+  those of the green CI runs of 2027-01-01 (the same on Python 3.12 and 3.14), then checked on Windows in a new
+  environment. `tests/test_constraints.py` (3 test cases): every direct dependency has a pin within its range,
+  and no documented install leaves the file out. No change in `src`.
+
+## Definition of done, checked on 2026-12-30, updated 2027-01-02
 
 | # | Point | State |
 |---|---|---|
 | 1 | Working end-to-end implementation | Met with scripted replies and lexical retrieval; **open** for real chat, embedding and reranking models |
 | 2 | Documented architecture | Met (`docs/architecture.md`, `docs/modules.md`, ADRs 0001-0018) |
-| 3 | Reproducible setup | Partly: README, `compose.yaml` for the database; **open**: no image for the application. Dependency ranges, no lock file |
+| 3 | Reproducible setup | Partly: README, pinned versions (`constraints.txt`), `compose.yaml` for the database; **open**: no image for the application |
 | 4 | Automated tests of critical functions | Met (see Test status) |
 | 5 | Error handling and logging | Met (typed errors, one HTTP error format, JSON logs, metrics) |
 | 6 | Runnable demonstration | Met (`demo`, output compared with the README) |
@@ -431,7 +437,14 @@ on 2026-12-07 or 2026-12-08 (see Known bugs); generation needs an LLM provider a
 - BM25 is in-memory only and rebuilt per process from the corpus files (also with the pgvector
   backend, ADR 0013); no persistence or incremental deletes API.
 
+- CI installs `constraints.txt` only, so a new release of a dependency that breaks something is noticed when the
+  file is refreshed, not before. The build backend (hatchling) is not pinned, and the pins carry no hashes.
+
 ## Test status
+
+2027-01-02 (session 31): `pytest` 903 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
+them), run as parallel
+parts; ruff, ruff format, mypy (69 source files) clean, all on the versions in `constraints.txt`. No live model run.
 
 2027-01-01 (session 30): `pytest` 900 passed and 39 skipped (pgvector, Docker Desktop not running; CI runs
 them), run as three parallel parts; ruff, ruff format, mypy (69 source files) clean. No live model run.
@@ -614,10 +627,9 @@ Python 3.14 on Windows 11, pypdf 7.2.0.
 
 ## Exact next step
 
-(Carried over: Docker Desktop was not running on 2027-01-01 either. The previous fallback, `serve` against three
-failing model servers, is done. Without Docker, the one gap left that needs neither a model nor a container is a setup
-with pinned versions: the dependency ranges in `pyproject.toml` are open and nothing records which
-versions the suite passed with (definition of done, point 3). A constraints file that CI installs with would close it.)
+(Carried over: Docker Desktop was not running on 2027-01-02 either. The previous fallback, pinned versions in
+`constraints.txt`, is done. Without Docker no gap is left that needs neither a model nor the owner, so a session
+without a commit is the right outcome then. The image should install with `-c constraints.txt`.)
 
 Add a `Dockerfile` (Python 3.12 slim, non-root user, `pip install ".[pgvector]"`, no dev
 dependencies) whose default command serves the Driftwood v2 corpus, copied into the image, on

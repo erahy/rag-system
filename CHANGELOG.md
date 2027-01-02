@@ -21,6 +21,7 @@ pgvector), with scripted model replies.
   two runs, and scores for the citations of an answer. A judge model can grade groundedness and relevance.
 - **HTTP API**: `/search`, `/ask`, `/health` and `/metrics`, with JSON logs, one error format and a size limit.
 - **Demo** without a model server, whose output is the same everywhere.
+- **Pinned versions**: `constraints.txt` holds the versions the checks last passed with, and CI installs them.
 
 ### What the benchmark says
 
